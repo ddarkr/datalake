@@ -1,17 +1,23 @@
 """Behavioral direct-file receive + worker-only import tests (Main runs).
 
 Covers exact bytes, interrupted PUT recovery, lost-ACK replay,
-offset conflicts, path/symlink/auth/disk bounds, growing partial JSONL, snapshot
+offset conflicts, path/symlink/auth/disk bounds, growing partial JSONL, capture
 replacement, legacy OTLP overlap dedup with exact nanoseconds,
 invalid-source isolation, and crash replay. No live data, no services.
 """
 
 import base64
+import concurrent.futures
+import http.client
 import hashlib
 import json
 import os
 import tempfile
+import sys
+import time
 import threading
+import types
+import urllib.parse
 import unittest
 from http.server import HTTPServer
 from unittest.mock import patch
@@ -23,8 +29,23 @@ from scripts.ingest.can.can_files import (
     FileImporter, FileStore, _parse_capture,
     _parse_chunk,
 )
-from scripts.ingest.can.can_receiver import Archive, Greptime, Receiver, Worker
+from scripts.ingest.can.can_receiver import Archive, DownstreamError, Greptime, Receiver, Worker
 from tests.test_can_receiver import SQLSink, synthetic_decoder
+
+class _DirtyFailureSink(SQLSink):
+    def do_POST(self):
+        payload = self.rfile.read(int(self.headers["Content-Length"]))
+        sql = urllib.parse.parse_qs(payload.decode("ascii"))["sql"][0]
+        failed = self.server.mode == "outage" or (
+            self.server.mode == "dirty_failure" and "vehicle_signal_dirty" in sql)
+        body = (b"failure" if failed else
+                json.dumps({"code": 0, "output": [
+                    {"affectedrows": sql.count("),(") + 1}]}).encode())
+        self.send_response(503 if failed else 200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
 
 AUTH = "fixture-user:fixture-password"
 AUTH_HEADER = "Basic " + base64.b64encode(AUTH.encode()).decode()
@@ -218,7 +239,7 @@ class FileStoreBehavior(unittest.TestCase):
             fix.put("serial_chunks.jsonl", _line(0, b"1"))
         self.assertEqual(ctx.exception.status, 507)
 
-    def test_capture_replace_and_snapshot_history(self):
+    def test_capture_replace_without_snapshot_history(self):
         fix = _Fixture(self)
         first = _capture()
         ack = fix.put("capture.json", first)
@@ -229,13 +250,109 @@ class FileStoreBehavior(unittest.TestCase):
         self.assertEqual(fix.store.path("s1", "capture.json").read_bytes(), second)
         snapshots = list((fix.store.root / "synthetic" / "fixture"
                           / "s1" / "snapshots").glob("*.json"))
-        self.assertEqual(len(snapshots), 2)
+        self.assertEqual(snapshots, [])
         with self.assertRaises(Exception) as ctx:
             fix.store.put("s1", "capture.json", 3, second)
         self.assertEqual(ctx.exception.status, 409)
 
 
 class LiveFileHttp(unittest.TestCase):
+    def test_blocked_commit_is_session_scoped(self):
+        fix = _Fixture(self)
+        server = Receiver(("127.0.0.1", 0), fix.archive, "synthetic", "fixture",
+                          "fixture-user", "fixture-password", timeout=3)
+        serving = threading.Thread(target=server.serve_forever, daemon=True)
+        serving.start()
+        entered, release = threading.Event(), threading.Event()
+        fix.put(SERIAL_FILE, b"old", session="a")
+        inode = fix.store.path("a", SERIAL_FILE).stat().st_ino
+        real_fsync = os.fsync
+
+        def held_fsync(fd):
+            if os.fstat(fd).st_ino == inode and not entered.is_set():
+                entered.set()
+                if not release.wait(10):
+                    raise TimeoutError("commit not released")
+            return real_fsync(fd)
+
+        def request(method, session, body=None, offset=0):
+            conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+            try:
+                headers = {"Authorization": AUTH_HEADER, **IDENT}
+                if method == "PUT":
+                    headers.update({"Content-Type": "application/octet-stream",
+                                    "X-CAN-Offset": str(offset)})
+                conn.request(method, f"/v1/files/{session}/{SERIAL_FILE}", body, headers)
+                response = conn.getresponse()
+                payload = response.read()
+                return response.status, json.loads(payload)
+            finally:
+                conn.close()
+
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+        try:
+            with patch.object(os, "fsync", side_effect=held_fsync):
+                first = pool.submit(request, "PUT", "a", b"one", 3)
+                self.assertTrue(entered.wait(5))
+                rival = pool.submit(request, "PUT", "a", b"two", 6)
+                other_get = pool.submit(request, "GET", "b")
+                other_put = pool.submit(request, "PUT", "b", b"other")
+                self.assertEqual(other_get.result(timeout=3)[0], 200)
+                self.assertEqual(other_put.result(timeout=3), (200, {
+                    "version": 2, "session_id": "b", "file": SERIAL_FILE, "offset": 5}))
+                self.assertFalse(first.done())
+                release.set()
+                self.assertEqual(first.result(timeout=5)[1]["offset"], 6)
+                self.assertEqual(rival.result(timeout=5)[1]["offset"], 9)
+            self.assertEqual(fix.store.path("a", SERIAL_FILE).read_bytes(), b"oldonetwo")
+            self.assertEqual(fix.store.path("b", SERIAL_FILE).read_bytes(), b"other")
+        finally:
+            release.set()
+            pool.shutdown(wait=True)
+            server.shutdown()
+            server.server_close()
+            serving.join(5)
+
+    def test_overlapping_writes_respect_disk_reservations(self):
+        fix = _Fixture(self)
+        fix.put(SERIAL_FILE, b"old", session="a")
+        fix.put(SERIAL_FILE, b"kept", session="b")
+        inode = fix.store.path("a", SERIAL_FILE).stat().st_ino
+        entered, release = threading.Event(), threading.Event()
+        real_fsync = os.fsync
+
+        def held_fsync(fd):
+            if os.fstat(fd).st_ino == inode and not entered.is_set():
+                entered.set()
+                if not release.wait(10):
+                    raise TimeoutError("commit not released")
+            return real_fsync(fd)
+
+        def put(session, offset, body):
+            try:
+                return fix.put(SERIAL_FILE, body, offset, session), None
+            except can_files.FileRejection as exc:
+                return None, exc.status
+
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+        try:
+            with patch("scripts.ingest.can.can_receiver.shutil.disk_usage",
+                       return_value=types.SimpleNamespace(free=7)), \
+                    patch.object(os, "fsync", side_effect=held_fsync):
+                first = pool.submit(put, "a", 3, b"1234")
+                self.assertTrue(entered.wait(5))
+                second = pool.submit(put, "b", 4, b"5678")
+                self.assertEqual(second.result(timeout=3), (None, 507))
+                self.assertEqual(fix.store.path("b", SERIAL_FILE).read_bytes(), b"kept")
+                release.set()
+                self.assertEqual(first.result(timeout=5)[0]["offset"], 7)
+                self.assertEqual(put("b", 4, b"5678")[0]["offset"], 8)
+            self.assertEqual(fix.store.path("a", SERIAL_FILE).read_bytes(), b"old1234")
+            self.assertEqual(fix.store.path("b", SERIAL_FILE).read_bytes(), b"kept5678")
+        finally:
+            release.set()
+            pool.shutdown(wait=True)
+
     def test_get_put_roundtrip_over_http(self):
         with tempfile.TemporaryDirectory() as directory:
             archive = Archive(Path(directory) / "raw.sqlite", disk_reserve_bytes=0)
@@ -536,14 +653,17 @@ class FileImporterBehavior(unittest.TestCase):
         self.assertEqual((ack["offset"], data.read_bytes()), (len(second), second))
         stale = fix.store.root / "synthetic" / "fixture" / "s1" / "snapshots" \
             / (hashlib.sha256(second).hexdigest() + ".json")
+        stale.parent.mkdir(exist_ok=True)
         stale.write_bytes(b"torn")
         third = _capture(extra={"note": "v3"})
         fix.put("capture.json", third)
         self.assertEqual(stale.read_bytes(), b"torn")
-        self.assertIn(third, [p.read_bytes() for p in stale.parent.glob("*.json")])
+        self.assertEqual(data.read_bytes(), third)
+        self.assertEqual(list(stale.parent.glob("*.json")), [stale])
         fix.put("capture.json", second)
         self.assertEqual(stale.read_bytes(), b"torn")
-        self.assertIn(second, [p.read_bytes() for p in stale.parent.glob("*.json")])
+        self.assertEqual(data.read_bytes(), second)
+        self.assertEqual(list(stale.parent.glob("*.json")), [stale])
 
     def test_partial_tail_waits_and_oversized_rejects(self):
         fix = _Fixture(self)
@@ -602,61 +722,398 @@ class FileImporterBehavior(unittest.TestCase):
         self.assertEqual(late.errors(), [])
 
 
-class FilePreservationBehavior(unittest.TestCase):
-    def test_worker_import_ack_and_restart_preserve_originals(self):
+class WorkerParallelBehavior(unittest.TestCase):
+    def test_blocked_file_import_does_not_block_decode_and_ack(self):
         fix = _Fixture(self)
-        lines = [_line(i, str(i).encode()).rstrip(b"\n") + b" " * 100000 + b"\n"
-                 for i in range(4)]
-        body = b"".join(lines)
-        capture = _capture(raw_hash=hashlib.sha256(body).hexdigest(),
-                           extra={"chunks": 4, "complete": True})
-        events = b'{"event":"synthetic"}\n'
-        for name, data in (("capture.json", capture), (SERIAL_FILE, body),
-                           ("events.jsonl", events)):
-            fix.put(name, data)
+        fix.put("capture.json", _capture(), session="ready")
+        fix.put(SERIAL_FILE, _line(0, b"0"), session="ready")
+        importer = FileImporter(fix.archive)
+        _drain(importer)
+        self.assertEqual(fix.archive.status()["raw_chunks"], 1)
+        entered, release, acked = threading.Event(), threading.Event(), threading.Event()
+
+        class HeldImporter:
+            def import_once(self):
+                entered.set()
+                if not release.wait(10):
+                    raise TimeoutError("import not released")
+                return importer.import_once()
+
+            def reclaim_once(self):
+                return False
+
         sink = HTTPServer(("127.0.0.1", 0), SQLSink)
         sink.mode = "ok"
+        serving = threading.Thread(target=sink.serve_forever, daemon=True)
+        serving.start()
+        greptime = Greptime(f"http://127.0.0.1:{sink.server_port}", "synthetic", "test", "test")
+        flush = fix.archive.flush_once
+
+        def observe_flush(*args, **kwargs):
+            count = flush(*args, **kwargs)
+            if count:
+                acked.set()
+            return count
+
+        worker = Worker(fix.archive, fix.decoder, greptime, interval=0.02,
+                        importer=HeldImporter())
+        try:
+            with patch.object(fix.archive, "flush_once", side_effect=observe_flush):
+                worker.start()
+                self.assertTrue(entered.wait(5))
+                self.assertTrue(acked.wait(5), "already-imported session was not ACKed")
+                state = fix.archive.status()
+                self.assertEqual(state["pending_rows"], 0)
+                self.assertEqual(state["counters"]["acked_rows_total"], 1)
+                self.assertFalse(release.is_set())
+        finally:
+            worker.stop_event.set()
+            release.set()
+            worker.join(5)
+            sink.shutdown()
+            sink.server_close()
+            serving.join(5)
+        self.assertFalse(worker.is_alive())
+
+
+    def test_import_stays_paused_between_watermarks(self):
+        from scripts.ingest.can import can_receiver
+
+        fix = _Fixture(self)
+        entered, release, high_seen = threading.Event(), threading.Event(), threading.Event()
+        middle, sampled_middle, imported = threading.Event(), threading.Event(), threading.Event()
+        importer = FileImporter(fix.archive)
+
+        class HeldImporter:
+            def __init__(self):
+                self.first = True
+
+            def import_once(self):
+                if self.first:
+                    self.first = False
+                    entered.set()
+                    if not release.wait(10):
+                        raise TimeoutError("import not released")
+                    return False
+                result = importer.import_once()
+                if result:
+                    imported.set()
+                return result
+
+            def reclaim_once(self):
+                return False
+
+        class Outage:
+            def send_body(self, body):
+                raise DownstreamError("greptime_failure")
+
+        sink = HTTPServer(("127.0.0.1", 0), SQLSink)
+        sink.mode = "ok"
+        serving = threading.Thread(target=sink.serve_forever, daemon=True)
+        serving.start()
+        greptime = Greptime(f"http://127.0.0.1:{sink.server_port}", "synthetic", "test", "test")
+        worker = Worker(fix.archive, fix.decoder, Outage(), interval=0.02, retry_interval=0.05,
+                        high_rows=3, low_rows=1, high_bytes=10000000, low_bytes=1000000,
+                        importer=HeldImporter())
+        gate = can_receiver.decode_paused
+
+        def observe_gate(*args, **kwargs):
+            result = gate(*args, **kwargs)
+            if threading.current_thread() is worker and result and args[-1]:
+                high_seen.set()
+            elif middle.is_set() and threading.current_thread() is not worker:
+                sampled_middle.set()
+            return result
+
+        try:
+            with patch.object(can_receiver, "decode_paused", side_effect=observe_gate):
+                worker.start()
+                self.assertTrue(entered.wait(5))
+                fix.put("capture.json", _capture(), session="later")
+                fix.put(SERIAL_FILE, _line(0, b"0"), session="later")
+                meta = {"schema_version": 1, "vehicle": "synthetic", "collector_id": "fixture",
+                        "session_id": "ready", "started_ns": STARTED_NS,
+                        "vehicle_firmware": "synthetic"}
+                fix.archive.accept(meta, [
+                    {"seq": n, "offset_ns": n, "phase": "capture", "data": b"t12320200\r"}
+                    for n in range(3)])
+                self.assertTrue(high_seen.wait(5))
+                self.assertEqual(fix.archive.status()["pending_rows"], 3)
+                self.assertEqual(fix.archive.flush_once(greptime, limit=1), 1)
+                self.assertEqual(fix.archive.status()["pending_rows"], 2)
+                middle.set()
+                release.set()
+                self.assertTrue(sampled_middle.wait(5))
+                self.assertFalse(imported.wait(0.3), "import resumed above the low watermark")
+                self.assertEqual(fix.archive.status()["raw_chunks"], 3)
+                self.assertEqual(fix.archive.flush_once(greptime, limit=1), 1)
+                worker.notify_decode()
+                self.assertTrue(imported.wait(5), "import did not resume at the low watermark")
+                self.assertEqual(fix.archive.status()["raw_chunks"], 4)
+        finally:
+            release.set()
+            worker.stop_event.set()
+            worker.join(5)
+            sink.shutdown()
+            sink.server_close()
+            serving.join(5)
+        self.assertFalse(worker.is_alive())
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "Linux hole punching required")
+class FileReclaimBehavior(unittest.TestCase):
+    def _reclaim(self, importer):
+        # A session can require several bounded passes, including an ACK barrier.
+        for _ in range(30):
+            importer.reclaim_once()
+
+    def _sink(self, handler=SQLSink):
+        sink = HTTPServer(("127.0.0.1", 0), handler)
+        sink.mode = "outage"
         thread = threading.Thread(target=sink.serve_forever, daemon=True)
         thread.start()
         self.addCleanup(thread.join, 3)
         self.addCleanup(sink.server_close)
         self.addCleanup(sink.shutdown)
-        greptime = Greptime(f"http://127.0.0.1:{sink.server_port}", "synthetic", "test", "test")
+        return sink, Greptime(f"http://127.0.0.1:{sink.server_port}", "synthetic", "test", "test")
 
-        # Observe multiple idle upload cycles after the actual full ACK, including
-        # the old periodic-reclamation interval, rather than relying on a sleep.
-        idle_after_ack = threading.Event()
-        for _ in range(2):
-            worker = Worker(fix.archive, fix.decoder, greptime, interval=0.02,
-                            importer=FileImporter(fix.archive))
-            original_wait = worker._wait_queue
-            idle_count = [0]
+    def test_only_imported_decoded_and_acked_prefix_is_reclaimed(self):
+        fix = _Fixture(self)
+        first = _line(0, b"0").rstrip(b"\n") + b" " * 100000 + b"\n"
+        second = _line(1, b"1").rstrip(b"\n") + b" " * 100000 + b"\n"
+        tail = _line(2, b"2")[:-5]
+        fix.put("capture.json", _capture())
+        fix.put(SERIAL_FILE, first + second + tail)
+        path = fix.store.path("s1", SERIAL_FILE)
+        original = path.read_bytes()
+        blocks = path.stat().st_blocks
+        importer = FileImporter(fix.archive, max_lines=1)
+        sink, greptime = self._sink(_DirtyFailureSink)
 
-            def counted_wait(hint, has_work):
-                if (threading.current_thread().name == "can-archive-uploader"
-                        and fix.archive.status()["counters"]["acked_rows_total"] > 0):
-                    idle_count[0] += 1
-                    if idle_count[0] >= 3:
-                        idle_after_ack.set()
-                return original_wait(hint, has_work)
+        self._reclaim(importer)  # Nothing imported.
+        self.assertEqual(path.read_bytes(), original)
+        self.assertTrue(importer.import_once())
+        self._reclaim(importer)  # Imported but not decoded.
+        self.assertEqual(path.read_bytes(), original)
+        self.assertTrue(fix.archive.decode_once(fix.decoder))
+        self._reclaim(importer)  # Decoded but not ACKed.
+        self.assertEqual(path.read_bytes(), original)
+        with self.assertRaises(DownstreamError):
+            fix.archive.flush_once(greptime)
+        self._reclaim(importer)  # Failed upload must not authorize reclaim.
+        self.assertEqual(path.read_bytes(), original)
+        sink.mode = "dirty_failure"
+        with self.assertRaisesRegex(DownstreamError, "dirty_notify_failure"):
+            fix.archive.flush_once(greptime)
+        self._reclaim(importer)
+        self.assertEqual(path.read_bytes(), original)
 
-            worker._wait_queue = counted_wait
-            idle_after_ack.clear()
-            worker.start()
+        sink.mode = "ok"
+        self.assertGreater(fix.archive.flush_once(greptime), 0)
+        self._reclaim(importer)
+        after = path.read_bytes()
+        self.assertEqual(len(after), len(original))
+        self.assertEqual(after[len(first):], second + tail)
+        self.assertNotEqual(after[:len(first)], first)
+        self.assertLess(path.stat().st_blocks, blocks)
+        with path.open("rb") as f:
+            self.assertLess(os.lseek(f.fileno(), 0, os.SEEK_HOLE), len(first))
+        self.assertEqual(fix.store.status("s1", SERIAL_FILE)["offset"], len(original))
+        with self.assertRaises(can_files.FileRejection) as conflict:
+            fix.put(SERIAL_FILE, first)
+        self.assertEqual(conflict.exception.status, 409)
+
+        # Restart and complete the unimported record and incomplete tail.
+        importer = FileImporter(fix.archive, max_lines=1)
+        remainder = _line(2, b"2")[-5:]
+        self.assertEqual(fix.put(SERIAL_FILE, remainder, len(original))["offset"],
+                         len(original) + len(remainder))
+        _drain(importer)
+        self.assertEqual(fix.archive.status()["raw_chunks"], 3)
+        self.assertEqual(path.read_bytes()[len(first):], second + tail + remainder)
+
+    def test_worker_reclaims_after_ack_and_restart(self):
+        fix = _Fixture(self)
+        body = _line(0, b"0").rstrip(b"\n") + b" " * 100000 + b"\n"
+        fix.put("capture.json", _capture())
+        fix.put(SERIAL_FILE, body)
+        path = fix.store.path("s1", SERIAL_FILE)
+        blocks = path.stat().st_blocks
+        sink, greptime = self._sink()
+        worker = Worker(fix.archive, fix.decoder, greptime, interval=0.02,
+                        importer=FileImporter(fix.archive))
+        worker.start()
+        try:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and fix.archive.status()["pending_rows"] == 0:
+                time.sleep(0.02)
+            self.assertGreater(fix.archive.status()["pending_rows"], 0)
+            self.assertEqual(path.read_bytes(), body)
+            sink.mode = "ok"
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and path.stat().st_blocks >= blocks:
+                time.sleep(0.02)
+            self.assertLess(path.stat().st_blocks, blocks)
+            self.assertEqual(fix.store.status("s1", SERIAL_FILE)["offset"], len(body))
+        finally:
+            worker.stop_event.set()
+            worker.join(5)
+            self.assertFalse(worker.is_alive())
+        restarted = FileImporter(fix.archive)
+        _drain(restarted)
+        self._reclaim(restarted)
+        self.assertEqual(fix.archive.status()["raw_chunks"], 1)
+
+    def test_acked_session_reclaims_while_another_outbox_is_pending(self):
+        fix = _Fixture(self)
+        first = _line(0, b"0").rstrip(b"\n") + b" " * 100000 + b"\n"
+        second = _line(0, b"0").rstrip(b"\n") + b" " * 100000 + b"\n"
+        for session in ("a", "b"):
+            fix.put("capture.json", _capture(), session=session)
+        fix.put(SERIAL_FILE, first, session="a")
+        importer = FileImporter(fix.archive)
+        _drain(importer)
+        self.assertTrue(fix.archive.decode_once(fix.decoder))
+        self._reclaim(importer)
+        sink, greptime = self._sink()
+        sink.mode = "ok"
+        self.assertGreater(fix.archive.flush_once(greptime), 0)
+        fix.put(SERIAL_FILE, second, session="b")
+        _drain(importer)
+        self.assertTrue(fix.archive.decode_once(fix.decoder))
+        self.assertGreater(fix.archive.status()["pending_rows"], 0)
+        path_a = fix.store.path("a", SERIAL_FILE)
+        path_b = fix.store.path("b", SERIAL_FILE)
+        blocks = path_a.stat().st_blocks
+        self._reclaim(importer)
+        self.assertGreater(fix.archive.status()["pending_rows"], 0)
+        self.assertLess(path_a.stat().st_blocks, blocks)
+        self.assertEqual(path_b.read_bytes(), second)
+
+    def test_sqlite_writer_does_not_block_file_receipt_or_abort_reclaim(self):
+        fix = _Fixture(self)
+        fix.archive = Archive(Path(fix.tmp.name) / "raw.sqlite", disk_reserve_bytes=0,
+                              max_database_bytes=256 * 1024 * 1024)
+        fix.store = FileStore(fix.archive, "synthetic", "fixture")
+        body = _line(0, b"0").rstrip(b"\n") + b" " * 100000 + b"\n"
+        fix.put("capture.json", _capture())
+        fix.put(SERIAL_FILE, body)
+        importer = FileImporter(fix.archive)
+        _drain(importer)
+        self.assertTrue(fix.archive.decode_once(fix.decoder))
+        sink, greptime = self._sink()
+        sink.mode = "ok"
+        self.assertGreater(fix.archive.flush_once(greptime), 0)
+        self.assertTrue(importer.reclaim_once())
+        self.assertTrue(importer.reclaim_once())
+        path = fix.store.path("s1", SERIAL_FILE)
+        blocks = path.stat().st_blocks
+        errors, offsets = [], []
+        entered, received = threading.Event(), threading.Event()
+
+        def reclaim():
+            entered.set()
             try:
-                self.assertTrue(idle_after_ack.wait(10))
-                status = fix.archive.status()
-                self.assertEqual(status["raw_chunks"], 4)
-                self.assertGreater(status["counters"]["acked_rows_total"], 0)
-                self.assertEqual(status["pending_rows"], 0)
-                for name, data in (("capture.json", capture), (SERIAL_FILE, body),
-                                   ("events.jsonl", events)):
-                    self.assertEqual(fix.store.path("s1", name).read_bytes(), data)
-                self.assertEqual(fix.put(SERIAL_FILE, body)["offset"], len(body))
+                importer.reclaim_once()
+            except Exception as exc:
+                errors.append(exc)
+
+        def status():
+            try:
+                offsets.append(fix.store.status("s1", SERIAL_FILE)["offset"])
             finally:
-                worker.stop_event.set()
-                worker.join(5)
-                self.assertFalse(worker.is_alive())
+                received.set()
+
+        with fix.archive.connect() as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            reclaimer = threading.Thread(target=reclaim)
+            reclaimer.start()
+            self.assertTrue(entered.wait(1))
+            reclaimer.join(0.2)
+            try:
+                self.assertTrue(reclaimer.is_alive())
+                receiver = threading.Thread(target=status)
+                receiver.start()
+                self.assertTrue(received.wait(1))
+                self.assertEqual(offsets, [len(body)])
+            finally:
+                writer.rollback()
+                reclaimer.join(5)
+                if "receiver" in locals():
+                    receiver.join(5)
+        self.assertFalse(reclaimer.is_alive())
+        self.assertEqual(errors, [])
+        self.assertLess(path.stat().st_blocks, blocks)
+
+    def test_interrupted_punch_resumes_after_restart(self):
+        fix = _Fixture(self)
+        body = _line(0, b"0").rstrip(b"\n") + b" " * 100000 + b"\n"
+        fix.put("capture.json", _capture())
+        fix.put(SERIAL_FILE, body)
+        importer = FileImporter(fix.archive)
+        _drain(importer)
+        self.assertTrue(fix.archive.decode_once(fix.decoder))
+        sink, greptime = self._sink()
+        sink.mode = "ok"
+        self.assertGreater(fix.archive.flush_once(greptime), 0)
+        self.assertTrue(importer.reclaim_once())
+        self.assertTrue(importer.reclaim_once())
+        path = fix.store.path("s1", SERIAL_FILE)
+        blocks = path.stat().st_blocks
+        with patch.object(can_files.os, "fsync", side_effect=OSError("interrupted")):
+            self.assertFalse(importer.reclaim_once())
+        self.assertLess(path.stat().st_blocks, blocks)
+        with self.assertRaises(can_files.FileRejection) as conflict:
+            fix.put(SERIAL_FILE, body)
+        self.assertEqual(conflict.exception.status, 409)
+        restarted = FileImporter(fix.archive)
+        self._reclaim(restarted)
+        self.assertEqual(fix.store.status("s1", SERIAL_FILE)["offset"], len(body))
+        self.assertEqual(restarted.errors(), [])
+
+    def test_replaced_inode_is_not_punched(self):
+        fix = _Fixture(self)
+        body = _line(0, b"0").rstrip(b"\n") + b" " * 100000 + b"\n"
+        fix.put("capture.json", _capture())
+        fix.put(SERIAL_FILE, body)
+        importer = FileImporter(fix.archive)
+        _drain(importer)
+        self.assertTrue(fix.archive.decode_once(fix.decoder))
+        self._reclaim(importer)
+        sink, greptime = self._sink()
+        sink.mode = "ok"
+        self.assertGreater(fix.archive.flush_once(greptime), 0)
+        path = fix.store.path("s1", SERIAL_FILE)
+        replacement = path.with_name("replacement")
+        replacement.write_bytes(body)
+        os.replace(replacement, path)
+        self._reclaim(importer)
+        self.assertEqual(path.read_bytes(), body)
+    def test_all_registered_epochs_must_finish_before_reclaim(self):
+        fix = _Fixture(self)
+        body = _line(0, b"0").rstrip(b"\n") + b" " * 100000 + b"\n"
+        fix.put("capture.json", _capture())
+        fix.put(SERIAL_FILE, body)
+        importer = FileImporter(fix.archive)
+        _drain(importer)
+        replay = synthetic_decoder(fix.tmp.name, revision="synthetic-v2")
+        fix.archive.register_epoch(replay, explicit=True)
+        self.assertTrue(fix.archive.decode_once(fix.decoder))
+        self._reclaim(importer)
+        sink, greptime = self._sink()
+        sink.mode = "ok"
+        self.assertGreater(fix.archive.flush_once(greptime), 0)
+        path = fix.store.path("s1", SERIAL_FILE)
+        blocks = path.stat().st_blocks
+        self._reclaim(importer)
+        self.assertEqual(path.read_bytes(), body)
+        self.assertTrue(fix.archive.decode_once(replay))
+        self._reclaim(importer)
+        self.assertEqual(path.read_bytes(), body)
+        self.assertGreater(fix.archive.flush_once(greptime), 0)
+        self._reclaim(importer)
+        self.assertLess(path.stat().st_blocks, blocks)
+
 
     def test_historical_intent_blocks_replay(self):
         fix = _Fixture(self)
@@ -671,6 +1128,7 @@ class FilePreservationBehavior(unittest.TestCase):
             conn.commit()
         importer = FileImporter(fix.archive)
         _drain(importer)
+        self._reclaim(importer)
         with self.assertRaises(can_files.FileRejection) as conflict:
             fix.put(SERIAL_FILE, body)
         self.assertEqual((conflict.exception.status, conflict.exception.reason), (409, "offset_conflict"))

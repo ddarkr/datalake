@@ -396,6 +396,22 @@ def main():
                                "import hashlib,sys; print(hashlib.sha256(open(sys.argv[1], 'rb').read()).hexdigest())",
                                path).strip()
 
+            def serial_state():
+                path = "/data/files/fixture/fixture/fixture-files/serial_chunks.jsonl"
+                result = compose(
+                    "exec", "-T", "can-receiver", "/opt/venv/bin/python", "-c",
+                    "import json,os,sys; p=sys.argv[1]; f=open(p,'rb'); "
+                    "print(json.dumps([os.stat(p).st_blocks,os.lseek(f.fileno(),0,os.SEEK_HOLE)]))",
+                    path)
+                return json.loads(result.strip())
+
+            def serial_suffix(offset):
+                path = "/data/files/fixture/fixture/fixture-files/serial_chunks.jsonl"
+                return compose(
+                    "exec", "-T", "can-receiver", "/opt/venv/bin/python", "-c",
+                    "import base64,sys; f=open(sys.argv[1],'rb'); f.seek(int(sys.argv[2])); "
+                    "print(base64.b64encode(f.read()).decode())", path, str(offset)).strip()
+
             compose("stop", "can-worker")
             put_file("capture.json", 0, capture, capture)
             split = len(original) // 2
@@ -410,6 +426,7 @@ def main():
             events = b'{"event":"synthetic"}\n'
             put_file("events.jsonl", 0, events, events)
             assert status()["raw_chunks"] == total_chunks + OUTAGE_CHUNKS
+            original_blocks, _ = serial_state()
             compose("start", "can-worker")
             file_expected = expect_rows([(meta_d, chunks_d)])
             wait_for(lambda: status()["raw_chunks"] == total_chunks + OUTAGE_CHUNKS + 1
@@ -420,12 +437,25 @@ def main():
                 assert _count(greptime_host, auth, db_name, "vehicle_signal",
                               "event_id='" + event_id + "' AND event_time=" + str(event_ns)
                               + " AND value_num=" + repr(value_num)) == 1
-            assert file_hash("serial_chunks.jsonl") == hashlib.sha256(original).hexdigest()
+            wait_for(lambda: serial_state()[0] < original_blocks, 120, "ACKed file space reclaimed")
+            assert serial_state()[1] < len(original)
             ack = get_file("serial_chunks.jsonl")
-            assert ack["offset"] == len(original)
-            put_file("serial_chunks.jsonl", 0, original[:split], original)
+            assert ack["version"] == 2 and ack["offset"] == len(original)
+            try:
+                put_file("serial_chunks.jsonl", 0, original[:split], original)
+            except urllib.error.HTTPError as error:
+                assert error.code == 409
+            else:
+                raise AssertionError("reclaimed prefix retry unexpectedly accepted")
+            compose("restart", "can-receiver", "can-worker")
+            endpoint = "http://" + compose("port", "can-receiver", "4319").strip() + "/v1/logs"
+            wait_for(unauthorized, 60, "receiver after reclaimed-file restart")
+            assert get_file("serial_chunks.jsonl")["offset"] == len(original)
+            compose("stop", "can-worker")
             extra = b'{"seq":1,"t_s":1,"phase":"capture","data_b64":"dDEyMzIwMjAwDQ=="}\n'
             put_file("serial_chunks.jsonl", ack["offset"], extra, original + extra)
+            assert serial_suffix(len(original)) == base64.b64encode(extra).decode()
+            compose("start", "can-worker")
             appended_chunk = {"seq": 1, "offset_ns": 1_000_000_000,
                               "phase": "capture", "data": b"t12320200\r"}
             appended_expected = expect_rows([(meta_d, chunks_d + [appended_chunk])])
@@ -437,7 +467,6 @@ def main():
             new_ns = appended_expected[new_id][0]
             assert _count(greptime_host, auth, db_name, "vehicle_signal",
                           "event_id='" + new_id + "' AND event_time=" + str(new_ns)) == 1
-            assert file_hash("serial_chunks.jsonl") == hashlib.sha256(original + extra).hexdigest()
             assert file_hash("capture.json") == hashlib.sha256(capture).hexdigest()
             assert file_hash("events.jsonl") == hashlib.sha256(events).hexdigest()
             assert get_file("capture.json")["offset"] == len(capture)

@@ -732,6 +732,9 @@ class Archive:
                 if existing[0] != decoder.mapping_revision:
                     raise ConfigurationError("decoder_epoch_mapping_conflict")
             else:
+                if (conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_reclaim_proof'").fetchone()
+                        and conn.execute("SELECT 1 FROM file_reclaim_proof WHERE stage='intent' LIMIT 1").fetchone()):
+                    raise ConfigurationError("reclaim_in_progress")
                 if conn.execute("SELECT 1 FROM raw_pruned LIMIT 1").fetchone() is not None:
                     raise ConfigurationError("re-decode_requires_unpruned_raw")
                 if not explicit and conn.execute("SELECT 1 FROM epochs LIMIT 1").fetchone():
@@ -1571,16 +1574,12 @@ def _wait_hint(stop_event, hint, interval, has_work):
 
 
 class Worker(threading.Thread):
-    """Decode/upload loops with decoded-outbox backpressure and wake hints (issue #11).
+    """Independent import, decode and upload loops with outbox backpressure.
 
-    High watermark pauses DECODE ONLY (raw accept keeps its existing
-    reserve/auth/atomic policy); low resumes. A batch already staged past the
-    gate may overshoot high by at most one DECODE_ROW_BUDGET batch. SQLite
-    tables stay authoritative: hints only skip idle sleeps via clear-before-
-    check, so lost hints and restarts fall back to periodic table rechecks.
-    A failed downstream sleeps its own retry backoff and is never busy-
-    retried by new-work hints. External stop_event.set() joins within ~50ms
-    slices; shutdown join semantics are unchanged.
+    High watermark pauses decode and new file imports; each resumes after both
+    counters reach their low marks. In-flight batches may finish after the
+    gate is crossed. SQLite remains authoritative; wake hints are advisory.
+    Failed operations use their own retry backoff.
     """
     def __init__(self, archive, decoder, greptime, interval=1, outbox_limit=20000, max_body_bytes=DEFAULT_MAX_BODY_BYTES,
                  high_rows=DEFAULT_OUTBOX_HIGH_ROWS, low_rows=DEFAULT_OUTBOX_LOW_ROWS,
@@ -1667,10 +1666,50 @@ class Worker(threading.Thread):
             # Empty outbox: hinted idle wait, periodic table recheck as fallback.
             self._wait_queue(self.archive.upload_ready, self._has_outbox)
 
+    def _import(self):
+        paused = False
+        while not self.stop_event.is_set():
+            try:
+                paused = decode_paused(self.archive, self.high_rows, self.high_bytes,
+                                       self.low_rows, self.low_bytes, paused or self._decode_paused)
+                if paused:
+                    # Do not consume the decoder's clear-before-check wake hint.
+                    self.stop_event.wait(self.interval)
+                    continue
+                progressed = self.importer.import_once()
+            except Exception as exc:
+                self._error(classify_error(exc))
+                self.stop_event.wait(self.retry_interval)
+                continue
+            if progressed:
+                self.notify_decode()
+            else:
+                self.stop_event.wait(self.interval)
+
+    def _reclaim(self):
+        while not self.stop_event.is_set():
+            try:
+                progressed = self.importer.reclaim_once()
+            except Exception as exc:
+                self._error(classify_error(exc))
+                self.stop_event.wait(self.interval)
+                continue
+            if not progressed and getattr(self.importer, "reclaim_scan_complete", True):
+                self.stop_event.wait(self.interval)
+
+
     def run(self):
-        uploader = threading.Thread(target=self._upload, name="can-archive-uploader", daemon=True)
-        uploader.start()
+        threads = [threading.Thread(target=self._upload, name="can-archive-uploader", daemon=True)]
+        if self.importer is not None:
+            threads.extend((
+                threading.Thread(target=self._import, name="can-file-importer", daemon=True),
+                threading.Thread(target=self._reclaim, name="can-file-reclaimer", daemon=True),
+            ))
+        started = []
         try:
+            for thread in threads:
+                thread.start()
+                started.append(thread)
             while not self.stop_event.is_set():
                 if self._decode_halted():
                     # Paused: decode only; raw accept continues, uploader drains.
@@ -1679,13 +1718,6 @@ class Worker(threading.Thread):
                     self._wait_queue(self.archive.decode_ready, lambda: not self._decode_halted())
                     continue
                 self._decode_paused = False
-                if self.importer is not None:
-                    try:
-                        self.importer.import_once()
-                    except Exception as exc:
-                        self._error(classify_error(exc))
-                        self.stop_event.wait(self.retry_interval)
-                        continue
                 try:
                     progressed = bool(self.archive.decode_once(self.decoder))
                 except Rejection as exc:
@@ -1708,8 +1740,9 @@ class Worker(threading.Thread):
                     self._wait_queue(self.archive.decode_ready, self._has_pending)
         finally:
             self.stop_event.set()
-            # Do not release exclusive archive ownership while an HTTP ACK is pending.
-            uploader.join()
+            # Keep archive ownership until all in-flight work, including HTTP ACKs, ends.
+            for thread in started:
+                thread.join()
 
 
 SERVER_CONCURRENCY = 8

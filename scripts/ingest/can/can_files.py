@@ -20,6 +20,8 @@ import base64
 import calendar
 import datetime
 import contextlib
+import ctypes
+import hashlib
 import errno
 import fcntl
 import json
@@ -29,7 +31,6 @@ import stat
 import threading
 import time
 import unicodedata
-import uuid
 from collections import deque
 from decimal import Decimal
 from pathlib import Path
@@ -38,6 +39,7 @@ FILES = ("capture.json", "serial_chunks.jsonl", "events.jsonl")
 CAPTURE_FILE = "capture.json"
 SERIAL_FILE = "serial_chunks.jsonl"
 MAX_FILE_RANGE = 4 * 1024 * 1024
+MAX_RECLAIM_BYTES = 8 * 1024 * 1024
 MAX_CAPTURE_BYTES = 64 * 1024
 MAX_LINE_BYTES = 128 * 1024
 MAX_CHUNK_BYTES = 65536
@@ -67,6 +69,12 @@ CREATE TABLE IF NOT EXISTS file_reclaim_state(
  dev INTEGER NOT NULL DEFAULT 0, ino INTEGER NOT NULL DEFAULT 0,
  size INTEGER NOT NULL DEFAULT 0, covered INTEGER NOT NULL DEFAULT 0,
  covered_seq INTEGER NOT NULL DEFAULT 0, intent_seq INTEGER NOT NULL DEFAULT 0,
+ PRIMARY KEY(vehicle,collector_id,session_id));
+CREATE TABLE IF NOT EXISTS file_reclaim_proof(
+ vehicle TEXT NOT NULL, collector_id TEXT NOT NULL, session_id TEXT NOT NULL,
+ start INTEGER NOT NULL, end INTEGER NOT NULL, next_seq INTEGER NOT NULL,
+ dev INTEGER NOT NULL, ino INTEGER NOT NULL, size INTEGER NOT NULL,
+ digest TEXT NOT NULL, ack_target INTEGER NOT NULL, epochs TEXT NOT NULL, stage TEXT NOT NULL,
  PRIMARY KEY(vehicle,collector_id,session_id));
 """
 
@@ -345,11 +353,18 @@ def _open_nofollow(path, write=False, create=False):
         raise FileRejection(503, "archive_unavailable") from None
 
 
+def _open_session_lock(directory):
+    fd = _open_nofollow(directory / ".lock", write=True, create=True)
+    info = os.fstat(fd)
+    if info.st_uid != os.getuid() or info.st_mode & 0o077:
+        os.close(fd)
+        raise FileRejection(503, "archive_unavailable")
+    return fd
+
+
 @contextlib.contextmanager
-def _file_lock(archive):
-    # ponytail: store-wide process lock; use per-session locks if contention matters.
-    path = str(Path(archive.path).parent / "files.lock")
-    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+def _file_lock(directory):
+    fd = _open_session_lock(directory)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield
@@ -370,8 +385,8 @@ class FileStore:
         self._archive = archive
         self.vehicle, self.collector_id = vehicle, collector_id
         self.root = Path(archive.path).parent / "files"
-        # ponytail: one store-wide lock; per-file locks only if contended.
-        self._lock = threading.RLock()
+        self._reserve_lock = threading.Lock()
+        self._reserved = 0
         _private_dir(self.root, True)
         _private_dir(self.root / vehicle, True)
         _private_dir(self.root / vehicle / collector_id, True)
@@ -463,6 +478,17 @@ class FileStore:
                 raise FileRejection(507, "archive_disk_reserve") from None
             raise FileRejection(503, "archive_unavailable") from None
 
+    @contextlib.contextmanager
+    def _reservation(self, additional):
+        with self._reserve_lock:
+            self._reserve(self._reserved + additional)
+            self._reserved += additional
+        try:
+            yield
+        finally:
+            with self._reserve_lock:
+                self._reserved -= additional
+
     def _status_capture(self, session_id, directory, data, preflight=False):
         # The renamed capture file is the sole commit: no offset sidecar,
         # so a crash can never pair a newer larger body with an older size.
@@ -485,10 +511,10 @@ class FileStore:
 
     def _status(self, session_id, filename, preflight):
         _check_names(session_id, filename)
-        with self._lock, _file_lock(self._archive):
-            directory = self._namespace(session_id, False)
-            if directory is None:
-                return _ack(session_id, filename, 0)
+        directory = self._namespace(session_id, False)
+        if directory is None:
+            return _ack(session_id, filename, 0)
+        with _file_lock(directory):
             data = directory / filename
             if filename == CAPTURE_FILE:
                 return self._status_capture(session_id, directory, data, preflight)
@@ -503,8 +529,8 @@ class FileStore:
             raise FileRejection(400, "invalid_file_body")
         if len(body) > (MAX_CAPTURE_BYTES if filename == CAPTURE_FILE else MAX_FILE_RANGE):
             raise FileRejection(413, "request_too_large")
-        with self._lock, _file_lock(self._archive):
-            directory = self._namespace(session_id, True)
+        directory = self._namespace(session_id, True)
+        with _file_lock(directory):
             data = directory / filename
             if filename == CAPTURE_FILE:
                 return self._put_capture(session_id, directory, data, offset, body)
@@ -522,38 +548,38 @@ class FileStore:
                 if offset != committed:
                     raise FileRejection(409, "offset_conflict")
                 if committed == 0:
-                    self._reserve(0)
-                    fd = _open_nofollow(data, write=True, create=True)
-                    try:
-                        os.fchmod(fd, 0o600)
-                        os.fsync(fd)
-                    finally:
-                        os.close(fd)
-                    self._write_atomic(directory, sidecar, b"0")
+                    with self._reservation(0):
+                        fd = _open_nofollow(data, write=True, create=True)
+                        try:
+                            os.fchmod(fd, 0o600)
+                            os.fsync(fd)
+                        finally:
+                            os.close(fd)
+                        self._write_atomic(directory, sidecar, b"0")
                 return _ack(session_id, filename, committed)
             if offset != committed:
                 if offset + len(body) > committed:
                     raise FileRejection(409, "offset_conflict")
                 return _ack(session_id, filename, committed)
-            self._reserve(len(body))
-            fd = _open_nofollow(data, write=True, create=True)
-            try:
-                if os.fstat(fd).st_size != committed:
-                    raise FileRejection(503, "archive_unavailable")
-                os.fchmod(fd, 0o600)
-                os.lseek(fd, offset, os.SEEK_SET)
-                view = memoryview(body)
-                while view:
-                    written = os.write(fd, view)
-                    view = view[written:]
-                os.fsync(fd)
-            except OSError:
-                raise FileRejection(503, "archive_unavailable") from None
-            finally:
-                os.close(fd)
-            committed += len(body)
-            self._write_atomic(directory, sidecar, str(committed).encode("ascii"))
-            return _ack(session_id, filename, committed)
+            with self._reservation(len(body)):
+                fd = _open_nofollow(data, write=True, create=True)
+                try:
+                    if os.fstat(fd).st_size != committed:
+                        raise FileRejection(503, "archive_unavailable")
+                    os.fchmod(fd, 0o600)
+                    os.lseek(fd, offset, os.SEEK_SET)
+                    view = memoryview(body)
+                    while view:
+                        written = os.write(fd, view)
+                        view = view[written:]
+                    os.fsync(fd)
+                except OSError:
+                    raise FileRejection(503, "archive_unavailable") from None
+                finally:
+                    os.close(fd)
+                committed += len(body)
+                self._write_atomic(directory, sidecar, str(committed).encode("ascii"))
+                return _ack(session_id, filename, committed)
 
     def _write_atomic(self, directory, target, body):
         """Stage + fsync + rename + dirsync; torn files are never committed."""
@@ -587,13 +613,9 @@ class FileStore:
     def _put_capture(self, session_id, directory, data, offset, body):
         if offset != 0:
             raise FileRejection(409, "offset_conflict")
-        self._reserve(len(body))
-        snapshots = directory / "snapshots"
-        _private_dir(snapshots, False)
-        snapshot = snapshots / (uuid.uuid4().hex + ".json")
-        self._write_atomic(snapshots, snapshot, body)
-        self._write_atomic(directory, data, body)
-        return _ack(session_id, CAPTURE_FILE, len(body))
+        with self._reservation(len(body)):
+            self._write_atomic(directory, data, body)
+            return _ack(session_id, CAPTURE_FILE, len(body))
 
 
 class FileImporter:
@@ -608,6 +630,10 @@ class FileImporter:
         self._max_lines, self._max_bytes = max_lines, max_bytes
         self._lock = threading.Lock()
         self._last = None
+        self._reclaim_last = ("", "", "")
+        self._reclaim_hot = None
+        self._reclaim_burst = 0
+        self.reclaim_scan_complete = False
         self._active = deque()
         self._since_scan = 16
         with archive.connect() as conn:
@@ -692,6 +718,263 @@ class FileImporter:
                     return True
             return False
 
+
+    def reclaim_once(self):
+        """Advance one session without waiting for the receiver's file lock."""
+        self.reclaim_scan_complete = False
+        if self._reclaim_hot is not None and self._reclaim_burst < 12:
+            key = self._reclaim_hot
+        else:
+            self._reclaim_hot = None
+            self._reclaim_burst = 0
+            with self._connect() as conn:
+                row = conn.execute(
+                    "SELECT vehicle,collector_id,session_id FROM file_import_state "
+                    "WHERE (vehicle,collector_id,session_id)>(?,?,?) "
+                    "ORDER BY vehicle,collector_id,session_id LIMIT 1", self._reclaim_last).fetchone()
+            if row is None:
+                self._reclaim_last = ("", "", "")
+                self.reclaim_scan_complete = True
+                return False
+            key = tuple(row)
+            self._reclaim_last = key
+        try:
+            progressed = self._reclaim_session(key)
+            if progressed:
+                self._reclaim_hot = key
+                self._reclaim_burst += 1
+            else:
+                self._reclaim_hot = None
+                self._reclaim_burst = 0
+            return progressed
+        except (OSError, FileRejection, _SourceInvalid) as exc:
+            self._reclaim_hot = None
+            self._reclaim_burst = 0
+            self._archive.record_error("file_reclaim_failure")
+            try:
+                self._fail(*key, SERIAL_FILE + ".reclaim",
+                           str(exc) if isinstance(exc, _SourceInvalid) else "reclaim_failed", 0)
+            except _SourceInvalid:
+                pass
+            return False
+
+    def _reclaim_session(self, key):
+        directory = self.root.joinpath(*key)
+        if any(p.is_symlink() or not p.is_dir() for p in
+               (self.root, self.root / key[0], self.root / key[0] / key[1], directory)):
+            raise _SourceInvalid("archive_changed")
+        path = directory / SERIAL_FILE
+        fd = os.open(str(path), os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            with self._connect() as conn:
+                conn.execute("BEGIN")
+                state = conn.execute("SELECT * FROM file_reclaim_state WHERE vehicle=? AND collector_id=? AND session_id=?", key).fetchone()
+                proof = conn.execute("SELECT * FROM file_reclaim_proof WHERE vehicle=? AND collector_id=? AND session_id=?", key).fetchone()
+                if proof:
+                    if proof["stage"] not in ("waiting", "ready", "intent", "done"):
+                        raise _SourceInvalid("archive_changed")
+                    if proof["start"] < 0 or proof["end"] <= proof["start"]:
+                        raise _SourceInvalid("archive_changed")
+                    if state is None:
+                        if proof["stage"] not in ("waiting", "ready") or proof["start"] != 0:
+                            raise _SourceInvalid("archive_changed")
+                    elif ((state["dev"], state["ino"]) != (proof["dev"], proof["ino"])
+                          or state["reclaimed"] != (proof["end"] if proof["stage"] == "done" else proof["start"])
+                          or (proof["stage"] in ("intent", "done") and state["intent_end"] != proof["end"])
+                          or (proof["stage"] in ("waiting", "ready") and state["intent_end"] not in (proof["start"], proof["end"]))):
+                        raise _SourceInvalid("archive_changed")
+                row = conn.execute(
+                    "SELECT f.file_offset,f.next_seq,f.meta_json,s.id,s.next_seq AS accepted "
+                    "FROM file_import_state f JOIN sessions s USING(vehicle,collector_id,session_id) "
+                    "WHERE f.vehicle=? AND f.collector_id=? AND f.session_id=?", key).fetchone()
+                if row is None or row["accepted"] < row["next_seq"]:
+                    raise _SourceInvalid("archive_changed")
+                if conn.execute(
+                    "SELECT 1 FROM file_import_errors WHERE vehicle=? AND collector_id=? AND session_id=? AND file IN (?,?)",
+                    (*key, CAPTURE_FILE, SERIAL_FILE)).fetchone():
+                    return False
+                epochs = conn.execute(
+                    "SELECT e.epoch,d.next_seq FROM epochs e LEFT JOIN decode_states d "
+                    "ON d.epoch=e.epoch AND d.session=? ORDER BY e.epoch", (row["id"],)).fetchall()
+                if not epochs:
+                    return False
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode):
+                    raise _SourceInvalid("archive_changed")
+                if proof and (proof["dev"], proof["ino"]) != (info.st_dev, info.st_ino):
+                    raise _SourceInvalid("archive_changed")
+                if state and ((state["dev"], state["ino"]) != (info.st_dev, info.st_ino)
+                              or state["reclaimed"] < 0 or state["intent_end"] < state["reclaimed"]
+                              or state["size"] > info.st_size or state["covered"] < state["intent_end"]
+                              or state["covered"] > row["file_offset"]
+                              or state["covered_seq"] > row["next_seq"]
+                              or state["intent_seq"] > row["next_seq"]):
+                    raise _SourceInvalid("archive_changed")
+                if proof and proof["stage"] == "waiting":
+                    if any(e[1] is None or e[1] < proof["next_seq"] for e in epochs):
+                        return False
+                    conn.commit()
+                    with self._connect() as barrier:
+                        barrier.execute("BEGIN IMMEDIATE")
+                        current_epochs = barrier.execute(
+                            "SELECT e.epoch,d.next_seq FROM epochs e LEFT JOIN decode_states d "
+                            "ON d.epoch=e.epoch AND d.session=? ORDER BY e.epoch", (row["id"],)).fetchall()
+                        if not current_epochs or any(e[1] is None or e[1] < proof["next_seq"] for e in current_epochs):
+                            return False
+                        ack = barrier.execute("SELECT value FROM archive_meta WHERE key='acked_rows_total'").fetchone()
+                        if ack is None:
+                            return False
+                        target = ack[0] + barrier.execute("SELECT COUNT(*) FROM outbox").fetchone()[0]
+                        barrier.execute(
+                            "UPDATE file_reclaim_proof SET ack_target=?,epochs=?,stage='ready' "
+                            "WHERE vehicle=? AND collector_id=? AND session_id=? AND stage='waiting'",
+                            (target, json.dumps([e[0] for e in current_epochs]), *key))
+                        barrier.commit()
+                    return True
+                if proof and proof["stage"] != "done":
+                    conn.commit()
+                    return self._finish_reclaim(key, fd, proof)
+                start = proof["end"] if proof else (state["reclaimed"] if state else 0)
+                seq = row["next_seq"]
+                if start > row["file_offset"]:
+                    raise _SourceInvalid("archive_changed")
+                end = (state["intent_end"] if state and state["intent_end"] > start
+                       else min(row["file_offset"], start + MAX_RECLAIM_BYTES))
+                if end <= start:
+                    return False
+                if end - start > MAX_RECLAIM_BYTES:
+                    raise _SourceInvalid("archive_changed")
+                conn.commit()
+                committed_raw = self._read_at(directory / (SERIAL_FILE + ".committed"), 0, 33)
+                path_info = os.stat(path, follow_symlinks=False)
+                if (not re.fullmatch(rb"[0-9]{1,19}", committed_raw)
+                        or int(committed_raw) != info.st_size or row["file_offset"] > info.st_size
+                        or (path_info.st_dev, path_info.st_ino) != (info.st_dev, info.st_ino)):
+                    raise _SourceInvalid("archive_changed")
+                data = os.pread(fd, end - start, start)
+                after = os.fstat(fd)
+                if len(data) != end - start:
+                    raise _SourceInvalid("archive_changed")
+                if (info.st_size, info.st_mtime_ns, info.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+                    return False
+                digest = hashlib.sha256(data).hexdigest()
+            with self._connect() as conn:
+                conn.execute(
+                    "INSERT INTO file_reclaim_proof VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                    "ON CONFLICT(vehicle,collector_id,session_id) DO UPDATE SET "
+                    "start=excluded.start,end=excluded.end,next_seq=excluded.next_seq,dev=excluded.dev,"
+                    "ino=excluded.ino,size=excluded.size,digest=excluded.digest,ack_target=excluded.ack_target,"
+                    "epochs=excluded.epochs,stage=excluded.stage",
+                    (*key, start, end, seq, info.st_dev, info.st_ino, info.st_size, digest, 0, "[]", "waiting"))
+                conn.commit()
+            return True
+        finally:
+            os.close(fd)
+
+    def _finish_reclaim(self, key, fd, proof):
+        start, end, seq = proof["start"], proof["end"], proof["next_seq"]
+        # Read/hash outside the receiver lock; fstat under the lock detects changes.
+        before = os.fstat(fd)
+        if proof["stage"] == "ready":
+            data = os.pread(fd, end - start, start)
+            if hashlib.sha256(data).hexdigest() != proof["digest"]:
+                raise _SourceInvalid("archive_changed")
+        after = os.fstat(fd)
+        directory = self.root.joinpath(*key)
+        capture_path = directory / CAPTURE_FILE
+        capture_fd = _open_nofollow(capture_path)
+        try:
+            capture_before = os.fstat(capture_fd)
+            capture_data = os.read(capture_fd, MAX_CAPTURE_BYTES + 1)
+            capture_after = os.fstat(capture_fd)
+        finally:
+            os.close(capture_fd)
+        if (len(capture_data) > MAX_CAPTURE_BYTES or
+                (capture_before.st_size, capture_before.st_mtime_ns, capture_before.st_ctime_ns) !=
+                (capture_after.st_size, capture_after.st_mtime_ns, capture_after.st_ctime_ns)):
+            return False
+        capture = _parse_capture(capture_data)
+        if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+            return False
+        with self._connect() as conn:
+            # Wait for SQLite without holding the receiver lock. The latter is
+            # nonblocking, so a receiver already holding it cannot deadlock us.
+            conn.execute("BEGIN IMMEDIATE")
+            lock = _open_session_lock(directory)
+            try:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return False
+                directory = self.root.joinpath(*key)
+                if any(p.is_symlink() or not p.is_dir() for p in
+                       (self.root, self.root / key[0], self.root / key[0] / key[1], directory)):
+                    raise _SourceInvalid("archive_changed")
+                capture_now = os.stat(capture_path, follow_symlinks=False)
+                if (capture_now.st_dev, capture_now.st_ino, capture_now.st_size, capture_now.st_mtime_ns, capture_now.st_ctime_ns) != (
+                        capture_after.st_dev, capture_after.st_ino, capture_after.st_size, capture_after.st_mtime_ns, capture_after.st_ctime_ns):
+                    return False
+                current = os.fstat(fd)
+                path_stat = os.stat(directory / SERIAL_FILE, follow_symlinks=False)
+                raw = self._read_at(directory / (SERIAL_FILE + ".committed"), 0, 33)
+                if (not re.fullmatch(rb"[0-9]{1,19}", raw) or int(raw) != current.st_size
+                        or current.st_size < proof["size"] or end > current.st_size
+                        or (current.st_dev, current.st_ino) != (path_stat.st_dev, path_stat.st_ino)
+                        or (current.st_dev, current.st_ino) != (proof["dev"], proof["ino"])):
+                    raise _SourceInvalid("archive_changed")
+                if (current.st_size, current.st_mtime_ns, current.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+                    return False
+                row = conn.execute(
+                    "SELECT f.file_offset,f.next_seq,f.meta_json,s.id FROM file_import_state f "
+                    "JOIN sessions s USING(vehicle,collector_id,session_id) "
+                    "WHERE f.vehicle=? AND f.collector_id=? AND f.session_id=?", key).fetchone()
+                meta = json.loads(row["meta_json"]) if row is not None else {}
+                if (not capture["ready"] or capture["started_ns"] != meta.get("started_ns")
+                        or capture["firmware"] != meta.get("vehicle_firmware")):
+                    raise _SourceInvalid("identity_conflict")
+                current_epochs = [r[0] for r in conn.execute("SELECT epoch FROM epochs ORDER BY epoch")]
+                if current_epochs != json.loads(proof["epochs"]):
+                    if proof["stage"] == "intent":
+                        raise _SourceInvalid("archive_changed")
+                    conn.execute("UPDATE file_reclaim_proof SET stage='waiting' WHERE vehicle=? AND collector_id=? AND session_id=?", key)
+                    conn.commit()
+                    return True
+                if (row is None or row["file_offset"] < end or row["next_seq"] < seq
+                        or not conn.execute("SELECT 1 FROM epochs LIMIT 1").fetchone()
+                        or conn.execute("SELECT 1 FROM epochs e LEFT JOIN decode_states d ON d.epoch=e.epoch AND d.session=? WHERE d.next_seq IS NULL OR d.next_seq<? LIMIT 1", (row["id"], seq)).fetchone()
+                        or conn.execute("SELECT 1 FROM file_import_errors WHERE vehicle=? AND collector_id=? AND session_id=? AND file IN (?,?)", (*key, CAPTURE_FILE, SERIAL_FILE)).fetchone()):
+                    return False
+                ack = conn.execute("SELECT value FROM archive_meta WHERE key='acked_rows_total'").fetchone()
+                if ack is None or ack[0] < proof["ack_target"]:
+                    return False
+                if proof["stage"] == "ready":
+                    conn.execute("UPDATE file_reclaim_proof SET stage='intent' WHERE vehicle=? AND collector_id=? AND session_id=?", key)
+                    conn.execute(
+                        "INSERT INTO file_reclaim_state VALUES(?,?,?,?,?,?,?,?,?,?,?) "
+                        "ON CONFLICT(vehicle,collector_id,session_id) DO UPDATE SET intent_end=excluded.intent_end,"
+                        "dev=excluded.dev,ino=excluded.ino,size=excluded.size,covered=excluded.covered,"
+                        "covered_seq=excluded.covered_seq,intent_seq=excluded.intent_seq",
+                        (*key, start, end, current.st_dev, current.st_ino, current.st_size, end, seq, seq))
+                conn.commit()
+                libc = ctypes.CDLL(None, use_errno=True)
+                try:
+                    fallocate = libc.fallocate
+                except AttributeError:
+                    raise OSError(errno.ENOTSUP, "hole punching unavailable") from None
+                fallocate.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_longlong, ctypes.c_longlong)
+                fallocate.restype = ctypes.c_int
+                if fallocate(fd, 3, start, end-start):
+                    error = ctypes.get_errno()
+                    raise OSError(error, os.strerror(error))
+                os.fsync(fd)
+            finally:
+                os.close(lock)
+        with self._connect() as conn:
+            conn.execute("UPDATE file_reclaim_state SET reclaimed=?,intent_end=? WHERE vehicle=? AND collector_id=? AND session_id=?", (end, end, *key))
+            conn.execute("UPDATE file_reclaim_proof SET stage='done' WHERE vehicle=? AND collector_id=? AND session_id=?", key)
+            conn.commit()
+        self._clear_error(*key, SERIAL_FILE + ".reclaim")
+        return True
 
     def _connect(self):
         return self._archive.connect()
