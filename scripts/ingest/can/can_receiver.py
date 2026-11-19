@@ -26,6 +26,7 @@ import shutil
 import signal
 import socket
 import sqlite3
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -1752,11 +1753,14 @@ class Receiver(HTTPServer):
     request_queue_size = 16
     daemon_threads = True
 
-    def __init__(self, address, archive, vehicle, collector_id, user, password, timeout=15, concurrency=SERVER_CONCURRENCY):
+    def __init__(self, address, archive, vehicle, collector_id, user, password, timeout=15, concurrency=SERVER_CONCURRENCY, max_chunk_bytes=MAX_FILE_RANGE):
         if not user or not password or ":" in user:
             raise ConfigurationError("can_otlp_credentials_required")
         if type(concurrency) is bool or not isinstance(concurrency, int) or concurrency < 1:
             raise ConfigurationError("invalid_receiver_concurrency")
+        if type(max_chunk_bytes) is not int or max_chunk_bytes < 1:
+            raise ConfigurationError("invalid_max_chunk_bytes")
+        self.max_chunk_bytes = max_chunk_bytes
         self.archive = archive
         self.vehicle, self.collector_id = _identity(vehicle), _identity(collector_id)
         with archive.connect() as conn:
@@ -1773,13 +1777,11 @@ class Receiver(HTTPServer):
 
     @property
     def files(self):
-        # Guard the lazy race with a dedicated lock (never a slot
-        # permit): concurrent first requests share one store whose
-        # RLock coordinates PUT/status.
+        # Concurrent first requests share one store and its space reservation.
         with self._files_lock:
             store = self._files
             if store is None:
-                store = FileStore(self.archive, self.vehicle, self.collector_id)
+                store = FileStore(self.archive, self.vehicle, self.collector_id, self.max_chunk_bytes)
                 self._files = store
             return store
 
@@ -2009,40 +2011,51 @@ class Handler(BaseHTTPRequestHandler):
                 lengths = self.headers.get_all("Content-Length", [])
                 if len(lengths) > 1 or (lengths and lengths[0] != "0"):
                     raise Rejection(400, "invalid_content_length")
-            try:
-                if put:
-                    self.server.files.preflight(session_id, filename)
-                else:
+                try:
                     ack = self.server.files.status(session_id, filename)
-            except FileRejection as exc:
-                raise Rejection(exc.status, exc.reason) from None
-            except FileConfigurationError:
-                raise Rejection(503, "archive_unavailable") from None
-            if not put:
+                except FileRejection as exc:
+                    raise Rejection(exc.status, exc.reason) from None
+                except FileConfigurationError:
+                    raise Rejection(503, "archive_unavailable") from None
                 self.reply(200, _json(ack).encode())
                 return
             lengths = self.headers.get_all("Content-Length", [])
             if len(lengths) != 1 or not re.fullmatch(r"[0-9]+", lengths[0]):
                 raise Rejection(400, "invalid_content_length")
-            if len(lengths[0]) > 10:
+            limit = MAX_CAPTURE_BYTES if filename == "capture.json" else self.server.max_chunk_bytes
+            normalized_length = lengths[0].lstrip("0") or "0"
+            max_length = str(min(limit + 32, sys.maxsize))
+            if (len(normalized_length) > len(max_length)
+                    or (len(normalized_length) == len(max_length) and normalized_length > max_length)):
                 raise Rejection(413, "request_too_large")
-            length = int(lengths[0])
-            limit = MAX_CAPTURE_BYTES if filename == "capture.json" else MAX_FILE_RANGE
-            if length > limit:
-                raise Rejection(413, "request_too_large")
+            length = int(normalized_length)
+            if length < 32:
+                raise Rejection(400, "invalid_content_length")
             types = self.headers.get_all("Content-Type", [])
             if len(types) != 1 or types[0].split(";", 1)[0].strip().lower() != "application/octet-stream":
                 raise Rejection(415, "unsupported_content_type")
             offsets = self.headers.get_all("X-CAN-Offset", [])
             if len(offsets) != 1 or not re.fullmatch(r"[0-9]{1,19}", offsets[0]):
                 raise Rejection(400, "invalid_file_offset")
+            offset = int(offsets[0])
+            if offset + length - 32 > INT64_MAX:
+                raise Rejection(400, "invalid_file_offset")
+            try:
+                self.server.files.preflight(session_id, filename)
+            except FileRejection as exc:
+                raise Rejection(exc.status, exc.reason) from None
+            except FileConfigurationError:
+                raise Rejection(503, "archive_unavailable") from None
             body = self.rfile.read(length) if length else b""
             if len(body) != length:
                 self._expected_remainder = length - len(body)
                 raise Rejection(400, "truncated_request")
             self._expected_remainder = 0
+            payload, digest = body[:-32], body[-32:]
+            if not hmac.compare_digest(hashlib.sha256(payload).digest(), digest):
+                raise Rejection(400, "hash_mismatch")
             try:
-                ack = self.server.files.put(session_id, filename, int(offsets[0]), body)
+                ack = self.server.files.put(session_id, filename, offset, payload)
             except FileRejection as exc:
                 raise Rejection(exc.status, exc.reason) from None
             except FileConfigurationError:
@@ -2093,7 +2106,7 @@ def _run_serve(args):
     otlp_user, otlp_password = _credentials("CAN_OTLP")
     with _role_archive(args, receiver_locks) as archive:
         server = Receiver((args.bind, args.port), archive, args.vehicle, args.collector_id,
-                          otlp_user, otlp_password, args.http_timeout)
+                          otlp_user, otlp_password, args.http_timeout, args.concurrency, args.max_chunk_bytes)
         previous_term = signal.getsignal(signal.SIGTERM)
         previous_int = signal.getsignal(signal.SIGINT)
 
@@ -2182,6 +2195,8 @@ def main(argv=None):
     serve.add_argument("--bind", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=4319)
     serve.add_argument("--http-timeout", type=float, default=15)
+    serve.add_argument("--concurrency", type=int, default=SERVER_CONCURRENCY)
+    serve.add_argument("--max-chunk-bytes", type=int, default=MAX_FILE_RANGE)
     serve.add_argument("--disk-reserve-mib", type=int, default=64)
     serve.add_argument("--raw-cache-mib", type=int, default=256, help="SQLite cache cap; 0 retains raw for archival replay")
     for command in (work, replay):

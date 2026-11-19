@@ -315,40 +315,54 @@ docker compose --env-file .env --profile can-receiver exec can-receiver \
 
 Pi uploader는 `/v1/files/<session_id>/<filename>`에 원본 bytes를 직접 보냅니다.
 허용 파일은 `capture.json`, `serial_chunks.jsonl`, `events.jsonl`이며 동일한 Basic 인증과
-`X-CAN-Vehicle`·`X-CAN-Collector` 경계를 적용합니다. `GET`과 `PUT` ACK는 파일 식별자와
-내구성 저장 offset을 포함하는 version 2 JSON입니다. `PUT`은 `Content-Length`와
-`X-CAN-Offset`을 사용하며 최대 4 MiB입니다. 파일·저장 위치를 동기화한 뒤에만 ACK합니다.
-`capture.json`은 최대 64 KiB 전체 스냅샷이고, 다른 두 파일은 append-only입니다.
-요청에 따라 전송 범위 SHA-256, 서버 기저장 내용 비교 및 업로드 후 전체 파일 해시 검증은
-수행하지 않습니다. 이미 저장됐다고 ACK한 구간의 손상이나 과거에 비워진 원본을 감지할 수
-없으며, Pi는 전체 ACK 후 해당 원본을 삭제할 수 있습니다.
+`X-CAN-Vehicle`·`X-CAN-Collector` 경계를 적용합니다. v3 `GET`은 `version`, `session_id`,
+`file`, 연속적으로 내구성 있게 수신한 prefix 끝인 `offset`, 그 밖의 검증된 내구성 범위
+`ranges`를 반환합니다. 범위는 정렬되고 겹치지 않으며 없으면 `[]`입니다.
+`PUT`은 `X-CAN-Offset`, `Content-Type: application/octet-stream`과 원본 길이 + 32인
+`Content-Length`를 사용합니다. 본문은 정확한 원본 bytes와 그 SHA-256 원시 32바이트 footer입니다.
+일반 범위의 원본은 설정된 수신 상한 이하이며, offset 0에서 원자적으로 교체하는
+`capture.json`은 최대 64 KiB입니다. 빈 파일도 SHA-256(empty)을 보냅니다. 서버는 digest와 요청 경계를 검증하고
+바이트와 수신 원장을 내구성 있게 저장한 뒤 ACK합니다. PUT 응답은 GET 상태에 실제 수락한
+`accepted_offset`, `accepted_length`를 더합니다. SHA는 base64 해독 결과가 아닌 파일 bytes에 적용됩니다.
+v2에서 이관한 prefix와 과거 회수된 바이트는 SHA 검증 증거가 아니며, Pi 삭제 전 서버 전체
+원본을 재대조하지 않습니다.
 
 수신 파일과 최신 메타데이터는 기존 raw 볼륨의 `/data/files` 아래에 저장합니다.
-수신 프로세스는 JSONL·CAN을 파싱하지 않습니다. `can-worker`의 importer가 완성된 줄을
-정확한 정수 ns로 읽어 기존 `Archive.accept`에 편입하므로, 이전 OTLP로 받은 같은
-세션/seq는 중복 생성하지 않습니다. 미편입 줄과 실패한 입력은 유지하며, 시작 시각이
-아직 없는 metadata는 해석 준비가 될 때까지 기다립니다.
+수신 프로세스는 JSONL·CAN을 파싱하지 않습니다. `can-worker`의 importer는 metadata가
+준비된 뒤 연속 prefix 내의 완성된 줄만 정확한 정수 ns로 읽어 기존 `Archive.accept`에
+편입하므로 이전 OTLP로 받은 같은 세션/seq는 중복 생성하지 않습니다. prefix 뒤에 수신된
+범위의 빈틈은 읽지 않으며 미편입 줄과 실패한 입력은 유지합니다.
 파일 ACK와 raw DB 편입·디코딩·Greptime ACK는 서로 다른 완료 경계입니다.
 기존 `/status`의 raw counter는 **편입된 청크**이며 파일 수신 bytes의 지표가 아닙니다.
 
-서로 다른 세션의 파일 요청은 병렬로 저장합니다. 같은 세션의 파일 저장과 원본 회수는 같은 잠금으로 순서를 지키며, worker의 파일 편입과 디코딩은 별도로 진행합니다. SQLite 쓰기는 여전히 하나씩 commit합니다.
+같은 파일의 겹치지 않는 범위도 병렬로 수신하며 완료 순서는 다를 수 있습니다. 수신 예약·원장과 worker 원본 회수는 같은 세션의 프로세스 간 동기화로 조정합니다. 네트워크 수신과 해시 계산 전체를 세션 잠금으로 직렬화하지 않으며 SQLite 쓰기는 여전히 하나씩 commit합니다.
+
+Pi `run`/`upload --chunk-bytes N`과 서버 `serve --max-chunk-bytes N`은 양의 정수
+바이트 수이며 기본값은 각각 4194304(4 MiB)입니다. 서버 최대값은 송신 청크 크기 이상이어야
+합니다. Pi `run`/`upload --parallel N`과 서버 `serve --concurrency N`은 각각 양의 동시
+요청 수를 설정하며 기본값은 둘 다 8입니다. 범위 크기와 동시 요청 수는 측정된 최적값이나
+처리량 보장이 아닌 조정 가능한 출발점입니다. 수집·네트워크·서버·저장 공간의 실제 여유를
+관찰하며 조정하세요.
 
 파일 편입은 기본 512줄·1 MiB 한도 안에서 4 KiB씩 읽고 필요한 줄이 모이면 멈춥니다. 최근 진행한 세션은 최대 64개만 유지하며, 성공한 캐시 편입 16회 뒤에는 디렉터리를 다시 탐색합니다. 캐시에서 진행할 작업이 없으면 바로 탐색합니다. 새 세션은 탐색 순서에 따라 발견되므로 지속적으로 밀린 세션이 많으면 첫 편입까지 더 기다릴 수 있습니다. 재시작 시 다시 탐색하며 편입 cursor와 ACK·복구 조건은 바꾸지 않습니다.
 
 편입 시도의 커서·오류 조회는 SQLite 연결 하나를 공유하고, capture 오류가 실제로 있을 때만 삭제합니다. 연결은 원본 수락 전에 닫으며 요청 경계 검사와 ACK·커서 저장의 영속 트랜잭션은 유지합니다.
 
-파일 ACK version 2는 기존 version 1과 호환되지 않습니다. 전환 시 이전 Pi 상태 파일을 별도로
-보존하고 서버 수신기·worker와 uploader를 교체합니다. Pi를 먼저 전환할 수는 있지만 v2 서버가
-준비되기 전에는 전송되지 않으며 v1 ACK는 거부됩니다. 실패 시 양쪽 버전과 상태를 함께 복구하며
-capture는 재시작하지 않습니다. v1에서 ACK된
-capture.json은 이행 시 inode와 크기가 같으면 완료로 간주하므로, 이행 전에 같은 inode와
-크기로 바뀐 내용은 감지하지 못합니다. 이전 SQLite spool의 import cursor는 서버 ACK가
-아니므로 재개 위치로 쓰지 않습니다.
+파일 ACK v3는 v2와 호환되지 않으며 자동 fallback하지 않습니다. 전환 시 capture는 계속 두고
+기존 uploader를 중지한 다음 receiver와 worker를 함께 중지·교체하고 v3 uploader를 시작합니다.
+Pi identity 상태, `.committed`, 원본 및 archive·cursor·outbox를 보존합니다. 기존 v2 offset은
+과거 ACK 위치로 이관할 뿐 SHA 일치를 증명하지 않고, 이미 회수된 바이트도 복원하지 않습니다.
+이전 SQLite spool의 import cursor는 서버 ACK가 아니므로 재개 위치로 쓰지 않습니다.
 기존 `/v1/logs`는 이전 클라이언트·복구 재전송용 수신 계약으로 계속 지원합니다.
 
-worker는 파일 편입과 모든 등록 epoch의 디코딩, signal·dirty 알림의 Greptime ACK가 끝난 serial prefix를 최대 8 MiB씩 hole punching으로 회수합니다. 파일 크기와 v2 ACK offset은 유지하며, 회수된 범위의 재전송은 `409`로 거절합니다. 미편입·미디코딩·미ACK 구간과 미완성 줄은 회수하지 않습니다. `capture.json`, `events.jsonl`과 기존 메타데이터 snapshot은 남습니다.
+v3의 연속되지 않은 수신 범위가 남은 상태에서 v2 receiver로 롤백하면 이전 복구가 ACK된
+데이터를 잘라낼 수 있습니다. 오프라인 롤백은 writer를 멈추고 모든 범위가 연속 prefix로
+합쳐졌거나 검증된 절차로 안전하게 변환된 것을 확인한 뒤 구 receiver·worker를 시작합니다.
+이 문서는 소스 계약이며 운영 배포·성능 측정이나 검증 완료의 증거가 아닙니다.
 
-회수된 원본은 복구되지 않습니다. Greptime의 디코딩된 신호는 미해석 frame·제어 기록의 대체본이 아니며, v2 offset ACK는 과거 원본의 바이트 일치나 이전 회수의 정확성을 증명하지 않습니다. 기존 hole 및 진행 중 intent는 복원하지 않습니다. 처리 중이거나 오류가 난 파일은 남으므로 `/data/files` 전체 크기가 SQLite 캐시 한도로 제한되는 것은 아닙니다. Pi의 protobuf 큐 용량도 서버 JSONL 최대 크기가 아닙니다.
+worker는 파일 편입과 모든 등록 epoch의 디코딩, signal·dirty 알림의 Greptime ACK가 끝난 serial prefix를 최대 8 MiB씩 hole punching으로 회수합니다. 파일 크기와 ACK offset은 유지하며, 회수된 범위의 재전송은 `409`로 거절합니다. 미편입·미디코딩·미ACK 구간과 미완성 줄은 회수하지 않습니다. `capture.json`, `events.jsonl`과 기존 메타데이터 snapshot은 남습니다. Pi의 완전 ACK된 비활성 원본 자동 삭제와 서버 회수 정책은 변경하지 않습니다.
+
+회수된 원본은 복구되지 않습니다. Greptime의 디코딩된 신호는 미해석 frame·제어 기록의 대체본이 아니며, 과거 v2 offset ACK는 원본 바이트 일치나 이전 회수의 정확성을 증명하지 않습니다. 기존 hole 및 진행 중 intent는 복원하지 않습니다. 처리 중이거나 오류가 난 파일은 남으므로 `/data/files` 전체 크기가 SQLite 캐시 한도로 제한되는 것은 아닙니다. Pi의 protobuf 큐 용량도 서버 JSONL 최대 크기가 아닙니다.
 
 #### SQLite 원본 처리 캐시
 

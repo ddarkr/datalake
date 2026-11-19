@@ -298,9 +298,10 @@ def _check_names(session_id, filename):
         raise FileRejection(404, "not_found")
 
 
-def _ack(session_id, filename, offset):
-    return {"version": 2, "session_id": session_id, "file": filename,
-            "offset": offset}
+def _ack(session_id, filename, offset, ranges=()):
+    return {"version": 3, "session_id": session_id, "file": filename,
+            "offset": offset, "ranges": [
+                {"offset": start, "length": end - start} for start, end in ranges]}
 
 
 def _fsync_dir(path):
@@ -377,11 +378,14 @@ def _file_lock(directory):
 class FileStore:
     """Receive-side exact-byte store; available as ``receiver.files``."""
 
-    def __init__(self, archive, vehicle, collector_id):
+    def __init__(self, archive, vehicle, collector_id, max_chunk_bytes=MAX_FILE_RANGE):
         if (type(vehicle) is not str or not _IDENTITY.fullmatch(vehicle)
                 or type(collector_id) is not str
                 or not _IDENTITY.fullmatch(collector_id)):
             raise FileConfigurationError("invalid_configured_identity")
+        if type(max_chunk_bytes) is not int or max_chunk_bytes < 1:
+            raise FileConfigurationError("invalid_max_chunk_bytes")
+        self.max_chunk_bytes = max_chunk_bytes
         self._archive = archive
         self.vehicle, self.collector_id = vehicle, collector_id
         self.root = Path(archive.path).parent / "files"
@@ -440,33 +444,50 @@ class FileStore:
             raise FileRejection(503, "archive_unavailable")
         return int(raw)
 
+
     def _recover(self, data, sidecar):
-        """Crash recovery: truncate any uncommitted append tail."""
+        """Recover the durable extent ledger, migrating legacy prefixes."""
+        ledger = sidecar.with_name(sidecar.name + ".ranges")
+        committed = self._read_committed(sidecar)
+        try:
+            raw = self._read_exact(ledger, INT64_MAX)
+        except FileRejection as exc:
+            if exc.status != 404 or ledger.is_symlink():
+                raise
+            prefix, ranges = committed, []
+        else:
+            try:
+                state = _strict_loads(raw)
+                prefix, ranges = state["offset"], state["ranges"]
+                if (type(prefix) is not int or prefix < committed or prefix > INT64_MAX
+                        or type(ranges) is not list):
+                    raise ValueError()
+                last = prefix
+                for pair in ranges:
+                    if (type(pair) is not list or len(pair) != 2
+                            or any(type(n) is not int for n in pair)
+                            or pair[0] <= last or pair[1] <= pair[0]
+                            or pair[1] > INT64_MAX):
+                        raise ValueError()
+                    last = pair[1]
+            except (ValueError, KeyError, TypeError):
+                raise FileRejection(503, "archive_unavailable") from None
         if data.is_symlink():
             raise FileRejection(404, "not_found")
-        committed = self._read_committed(sidecar)
         try:
             fd = _open_nofollow(data)
         except FileRejection as exc:
-            if exc.status == 404 and committed == 0 and not data.exists():
-                return 0
+            if exc.status == 404 and prefix == 0 and not ranges and not data.exists():
+                return prefix, ranges
             raise
         try:
-            size = os.fstat(fd).st_size
+            if os.fstat(fd).st_size < (ranges[-1][1] if ranges else prefix):
+                raise FileRejection(503, "archive_unavailable")
         finally:
             os.close(fd)
-        if size < committed:
-            raise FileRejection(503, "archive_unavailable")
-        if size > committed:
-            fd = _open_nofollow(data, write=True)
-            try:
-                os.ftruncate(fd, committed)
-                os.fsync(fd)
-            except OSError:
-                raise FileRejection(503, "archive_unavailable") from None
-            finally:
-                os.close(fd)
-        return committed
+        if prefix != committed:
+            self._write_atomic(data.parent, sidecar, str(prefix).encode("ascii"))
+        return prefix, ranges
 
 
     def _reserve(self, additional):
@@ -518,68 +539,66 @@ class FileStore:
             data = directory / filename
             if filename == CAPTURE_FILE:
                 return self._status_capture(session_id, directory, data, preflight)
-            committed = self._recover(data, directory / (filename + ".committed"))
-            return _ack(session_id, filename, committed)
+            committed, ranges = self._recover(data, directory / (filename + ".committed"))
+            return _ack(session_id, filename, committed, ranges)
 
     def put(self, session_id, filename, offset, body):
         _check_names(session_id, filename)
-        if type(offset) is not int or offset < 0:
-            raise FileRejection(400, "invalid_file_offset")
         if type(body) is not bytes:
             raise FileRejection(400, "invalid_file_body")
-        if len(body) > (MAX_CAPTURE_BYTES if filename == CAPTURE_FILE else MAX_FILE_RANGE):
+        if type(offset) is not int or offset < 0 or offset + len(body) > INT64_MAX:
+            raise FileRejection(400, "invalid_file_offset")
+        if len(body) > (MAX_CAPTURE_BYTES if filename == CAPTURE_FILE else self.max_chunk_bytes):
             raise FileRejection(413, "request_too_large")
         directory = self._namespace(session_id, True)
         with _file_lock(directory):
             data = directory / filename
             if filename == CAPTURE_FILE:
-                return self._put_capture(session_id, directory, data, offset, body)
+                ack = self._put_capture(session_id, directory, data, offset, body)
+                ack.update(accepted_offset=offset, accepted_length=len(body))
+                return ack
             sidecar = directory / (filename + ".committed")
-            committed = self._recover(data, sidecar)
-            if filename == SERIAL_FILE and offset < committed:
-                with self._archive.connect() as conn:
-                    row = conn.execute(
-                        "SELECT MAX(reclaimed,intent_end) FROM file_reclaim_state "
-                        "WHERE vehicle=? AND collector_id=? AND session_id=?",
-                        (self.vehicle, self.collector_id, session_id)).fetchone()
-                if row is not None and offset < row[0]:
-                    raise FileRejection(409, "offset_conflict")
-            if not body:
-                if offset != committed:
-                    raise FileRejection(409, "offset_conflict")
-                if committed == 0:
-                    with self._reservation(0):
-                        fd = _open_nofollow(data, write=True, create=True)
-                        try:
-                            os.fchmod(fd, 0o600)
-                            os.fsync(fd)
-                        finally:
-                            os.close(fd)
-                        self._write_atomic(directory, sidecar, b"0")
-                return _ack(session_id, filename, committed)
-            if offset != committed:
-                if offset + len(body) > committed:
-                    raise FileRejection(409, "offset_conflict")
-                return _ack(session_id, filename, committed)
+            committed, ranges = self._recover(data, sidecar)
+            end = offset + len(body)
+            if offset < committed or any(offset < stop and end > start for start, stop in ranges):
+                raise FileRejection(409, "offset_conflict")
+            if not body and offset != committed:
+                raise FileRejection(409, "offset_conflict")
             with self._reservation(len(body)):
                 fd = _open_nofollow(data, write=True, create=True)
                 try:
-                    if os.fstat(fd).st_size != committed:
-                        raise FileRejection(503, "archive_unavailable")
                     os.fchmod(fd, 0o600)
-                    os.lseek(fd, offset, os.SEEK_SET)
                     view = memoryview(body)
+                    position = offset
                     while view:
-                        written = os.write(fd, view)
+                        written = os.pwrite(fd, view, position)
+                        if written <= 0:
+                            raise OSError("short write")
+                        position += written
                         view = view[written:]
                     os.fsync(fd)
                 except OSError:
                     raise FileRejection(503, "archive_unavailable") from None
                 finally:
                     os.close(fd)
-                committed += len(body)
+                if body:
+                    merged = []
+                    for start, stop in sorted([*ranges, [offset, end]]):
+                        if merged and start == merged[-1][1]:
+                            merged[-1][1] = stop
+                        else:
+                            merged.append([start, stop])
+                    if merged and merged[0][0] == committed:
+                        committed = merged.pop(0)[1]
+                    ranges = merged
+                ledger = sidecar.with_name(sidecar.name + ".ranges")
+                state = json.dumps({"offset": committed, "ranges": ranges},
+                                   separators=(",", ":")).encode("ascii")
+                self._write_atomic(directory, ledger, state)
                 self._write_atomic(directory, sidecar, str(committed).encode("ascii"))
-                return _ack(session_id, filename, committed)
+                ack = _ack(session_id, filename, committed, ranges)
+                ack.update(accepted_offset=offset, accepted_length=len(body))
+                return ack
 
     def _write_atomic(self, directory, target, body):
         """Stage + fsync + rename + dirsync; torn files are never committed."""
@@ -847,8 +866,12 @@ class FileImporter:
                 conn.commit()
                 committed_raw = self._read_at(directory / (SERIAL_FILE + ".committed"), 0, 33)
                 path_info = os.stat(path, follow_symlinks=False)
+                snapshot = os.fstat(fd)
+                if (info.st_size, info.st_mtime_ns, info.st_ctime_ns) != (
+                        snapshot.st_size, snapshot.st_mtime_ns, snapshot.st_ctime_ns):
+                    return False
                 if (not re.fullmatch(rb"[0-9]{1,19}", committed_raw)
-                        or int(committed_raw) != info.st_size or row["file_offset"] > info.st_size
+                        or int(committed_raw) > info.st_size or row["file_offset"] > int(committed_raw)
                         or (path_info.st_dev, path_info.st_ino) != (info.st_dev, info.st_ino)):
                     raise _SourceInvalid("archive_changed")
                 data = os.pread(fd, end - start, start)
@@ -917,8 +940,8 @@ class FileImporter:
                 current = os.fstat(fd)
                 path_stat = os.stat(directory / SERIAL_FILE, follow_symlinks=False)
                 raw = self._read_at(directory / (SERIAL_FILE + ".committed"), 0, 33)
-                if (not re.fullmatch(rb"[0-9]{1,19}", raw) or int(raw) != current.st_size
-                        or current.st_size < proof["size"] or end > current.st_size
+                if (not re.fullmatch(rb"[0-9]{1,19}", raw) or int(raw) > current.st_size
+                        or end > int(raw) or current.st_size < proof["size"] or end > current.st_size
                         or (current.st_dev, current.st_ino) != (path_stat.st_dev, path_stat.st_ino)
                         or (current.st_dev, current.st_ino) != (proof["dev"], proof["ino"])):
                     raise _SourceInvalid("archive_changed")

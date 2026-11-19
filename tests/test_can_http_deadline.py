@@ -4,7 +4,9 @@ Run: python -m unittest discover -s tests -p test_can_http_deadline.py
 """
 import base64
 import gzip
+import hashlib
 import http.client
+import json
 import socket
 import tempfile
 import threading
@@ -16,7 +18,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from scripts.ingest.can.can_otlp_wire import check_response, encode_batch
-from scripts.ingest.can.can_receiver import Archive, Receiver
+from scripts.ingest.can.can_receiver import Archive, ConfigurationError, Receiver
 from tests.test_can_receiver import synthetic_decoder
 
 
@@ -35,6 +37,81 @@ def _stop(server, thread):
 
 
 class HttpDeadline(unittest.TestCase):
+    def test_file_chunk_limit_and_lost_ack_recovery_after_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Archive(Path(directory) / "raw.sqlite", disk_reserve_bytes=0)
+            limit = 4 * 1024 * 1024 + 1
+            body = b"x" * limit
+            path = "/v1/files/chunk-limit/serial_chunks.jsonl"
+            headers = {
+                "Authorization": "Basic " + base64.b64encode(
+                    b"fixture-user:fixture-password").decode(),
+                "X-CAN-Vehicle": "synthetic", "X-CAN-Collector": "fixture",
+                "Content-Type": "application/octet-stream",
+            }
+            server, thread = _serve(archive, timeout=15, max_chunk_bytes=limit)
+
+            def request(method, payload=None, offset=0):
+                conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=15)
+                try:
+                    conn.request(method, path, body=payload,
+                                 headers={**headers, "X-CAN-Offset": str(offset)})
+                    response = conn.getresponse()
+                    return response.status, json.loads(response.read())
+                finally:
+                    conn.close()
+
+            try:
+                status, _ = request("PUT", body + bytes(32), 1)
+                self.assertEqual(status, 400)
+                status, ack = request("PUT", body + hashlib.sha256(body).digest(), 1)
+                self.assertEqual(status, 200)
+                expected = {"version": 3, "session_id": "chunk-limit",
+                            "file": "serial_chunks.jsonl", "offset": 0,
+                            "ranges": [{"offset": 1, "length": limit}]}
+                self.assertEqual({key: ack[key] for key in expected}, expected)
+                self.assertEqual((ack["accepted_offset"], ack["accepted_length"]), (1, limit))
+                data = server.files.path("chunk-limit", "serial_chunks.jsonl")
+                self.assertEqual(data.read_bytes(), b"\0" + body)
+
+                conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=15)
+                try:
+                    conn.putrequest("PUT", path)
+                    for key, value in {**headers, "X-CAN-Offset": str(limit + 1),
+                                       "Content-Length": str(limit + 1 + 32)}.items():
+                        conn.putheader(key, value)
+                    conn.endheaders()
+                    response = conn.getresponse()
+                    self.assertEqual(response.status, 413)
+                    response.read()
+                finally:
+                    conn.close()
+                self.assertEqual(request("GET"), (200, expected))
+                self.assertEqual(data.read_bytes(), b"\0" + body)
+            finally:
+                _stop(server, thread)
+
+            # The sender lost the original PUT response and asks the restarted
+            # receiver which range is durable before deciding what to resend.
+            server, thread = _serve(archive, timeout=15, max_chunk_bytes=1)
+            try:
+                self.assertEqual(request("GET"), (200, expected))
+                status, ack = request("PUT", b"a" + hashlib.sha256(b"a").digest())
+                self.assertEqual(status, 200)
+                self.assertEqual((ack["offset"], ack["ranges"]), (limit + 1, []))
+                self.assertEqual(data.read_bytes(), b"a" + body)
+            finally:
+                _stop(server, thread)
+
+    def test_nonpositive_file_chunk_limit_is_invalid(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Archive(Path(directory) / "raw.sqlite", disk_reserve_bytes=0)
+            for limit in (0, -1):
+                with self.subTest(limit=limit):
+                    with self.assertRaises(ConfigurationError):
+                        Receiver(("127.0.0.1", 0), archive, "synthetic", "fixture",
+                                 "fixture-user", "fixture-password", max_chunk_bytes=limit)
+
     def test_keepalive_survives_beyond_timeout_across_fast_requests(self):
         with tempfile.TemporaryDirectory() as directory:
             archive = Archive(Path(directory) / "raw.sqlite", disk_reserve_bytes=0)

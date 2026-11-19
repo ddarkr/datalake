@@ -372,15 +372,17 @@ def main():
 
             def put_file(name, offset, body, full):
                 url = endpoint.removesuffix("/v1/logs") + "/v1/files/fixture-files/" + name
-                request = urllib.request.Request(url, data=body, method="PUT", headers={
+                request = urllib.request.Request(url, data=body + hashlib.sha256(body).digest(),
+                                                 method="PUT", headers={
                     "Authorization": status_auth, "Content-Type": "application/octet-stream",
                     "X-CAN-Vehicle": "fixture", "X-CAN-Collector": "fixture",
                     "X-CAN-Offset": str(offset)})
                 with urllib.request.urlopen(request, timeout=30) as response:
                     assert response.status == 200
                     ack = json.load(response)
-                assert ack == {"version": 2, "session_id": "fixture-files", "file": name,
-                               "offset": len(full)}, ack
+                assert ack == {"version": 3, "session_id": "fixture-files", "file": name,
+                               "offset": len(full), "ranges": [],
+                               "accepted_offset": offset, "accepted_length": len(body)}, ack
 
             def get_file(name):
                 url = endpoint.removesuffix("/v1/logs") + "/v1/files/fixture-files/" + name
@@ -421,7 +423,12 @@ def main():
             endpoint = "http://" + compose("port", "can-receiver", "4319").strip() + "/v1/logs"
             wait_for(unauthorized, 60, "receiver after partial file restart")
             # Lost-ACK duplicate and subsequent append must retain exact bytes.
-            put_file("serial_chunks.jsonl", 0, original[:split], original[:split])
+            try:
+                put_file("serial_chunks.jsonl", 0, original[:split], original[:split])
+            except urllib.error.HTTPError as error:
+                assert error.code == 409
+                ack = get_file("serial_chunks.jsonl")
+                assert ack["offset"] == split and ack["ranges"] == []
             put_file("serial_chunks.jsonl", split, original[split:], original)
             events = b'{"event":"synthetic"}\n'
             put_file("events.jsonl", 0, events, events)
@@ -440,7 +447,7 @@ def main():
             wait_for(lambda: serial_state()[0] < original_blocks, 120, "ACKed file space reclaimed")
             assert serial_state()[1] < len(original)
             ack = get_file("serial_chunks.jsonl")
-            assert ack["version"] == 2 and ack["offset"] == len(original)
+            assert ack["version"] == 3 and ack["offset"] == len(original) and ack["ranges"] == []
             try:
                 put_file("serial_chunks.jsonl", 0, original[:split], original)
             except urllib.error.HTTPError as error:

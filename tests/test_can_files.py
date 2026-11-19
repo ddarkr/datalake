@@ -144,11 +144,42 @@ class StrictParsing(unittest.TestCase):
         self.assertTrue(ok["ready"])
 
 class FileStoreBehavior(unittest.TestCase):
+    def test_configured_chunk_limit_and_recovery_after_lowering(self):
+        fix = _Fixture(self)
+        limit = 4 * 1024 * 1024 + 1
+        store = FileStore(fix.archive, "synthetic", "fixture", max_chunk_bytes=limit)
+        body = b"x" * limit
+        ack = store.put("large", SERIAL_FILE, 1, body)
+        expected = {"version": 3, "session_id": "large", "file": SERIAL_FILE,
+                    "offset": 0, "ranges": [{"offset": 1, "length": limit}]}
+        self.assertEqual({key: ack[key] for key in expected}, expected)
+        path = store.path("large", SERIAL_FILE)
+        self.assertEqual(path.read_bytes(), b"\0" + body)
+
+        with self.assertRaises(can_files.FileRejection) as rejected:
+            store.put("large", SERIAL_FILE, limit + 1, b"y" * (limit + 1))
+        self.assertEqual(rejected.exception.status, 413)
+        self.assertEqual(store.status("large", SERIAL_FILE), expected)
+        self.assertEqual(path.read_bytes(), b"\0" + body)
+
+        restarted = FileStore(fix.archive, "synthetic", "fixture", max_chunk_bytes=1)
+        self.assertEqual(restarted.status("large", SERIAL_FILE), expected)
+        completed = restarted.put("large", SERIAL_FILE, 0, b"a")
+        self.assertEqual((completed["offset"], completed["ranges"]), (limit + 1, []))
+        self.assertEqual(path.read_bytes(), b"a" + body)
+
+    def test_nonpositive_chunk_limit_is_invalid(self):
+        fix = _Fixture(self)
+        for limit in (0, -1):
+            with self.subTest(limit=limit):
+                with self.assertRaises(can_files.FileConfigurationError):
+                    FileStore(fix.archive, "synthetic", "fixture", max_chunk_bytes=limit)
+
     def test_exact_bytes_and_status(self):
         fix = _Fixture(self)
         self.assertEqual(fix.store.status("new", "serial_chunks.jsonl"),
-                         {"version": 2, "session_id": "new",
-                          "file": "serial_chunks.jsonl", "offset": 0})
+                         {"version": 3, "session_id": "new",
+                          "file": "serial_chunks.jsonl", "offset": 0, "ranges": []})
         body = _line(0, b"0.000000007")
         ack = fix.put("serial_chunks.jsonl", body)
         self.assertEqual(ack["offset"], len(body))
@@ -163,24 +194,26 @@ class FileStoreBehavior(unittest.TestCase):
         with open(data, "ab") as handle:
             handle.write(b"uncommitted-tail")
         ack = fix.store.status("s1", "serial_chunks.jsonl")
-        self.assertEqual((ack["offset"], data.read_bytes()), (len(body), body))
+        self.assertEqual(ack["offset"], len(body))
+        self.assertEqual(data.read_bytes()[:len(body)], body)
 
     def test_lost_ack_replay_and_offset_conflicts(self):
         fix = _Fixture(self)
         body = _line(0, b"0.000000007")
         first = fix.put("serial_chunks.jsonl", body)
-        replay = fix.put("serial_chunks.jsonl", body, offset=0)
-        self.assertEqual(replay, first)
-        self.assertEqual(fix.put("serial_chunks.jsonl", b"z", offset=0), first)
+        try:
+            replay = fix.put("serial_chunks.jsonl", body, offset=0)
+        except can_files.FileRejection as exc:
+            self.assertEqual(exc.status, 409)
+            self.assertEqual(fix.store.status("s1", SERIAL_FILE)["offset"], len(body))
+        else:
+            self.assertEqual(replay, first)
+        for offset, conflicting in ((0, b"z"), (0, body + b"x"),
+                                    (1, _line(9, b"9"))):
+            with self.assertRaises(Exception) as ctx:
+                fix.put("serial_chunks.jsonl", conflicting, offset=offset)
+            self.assertEqual(ctx.exception.status, 409)
         self.assertEqual(fix.store.path("s1", SERIAL_FILE).read_bytes(), body)
-        with self.assertRaises(Exception) as ctx:
-            fix.put("serial_chunks.jsonl", body + b"x", offset=0)
-        self.assertEqual(ctx.exception.status, 409)
-        self.assertEqual(fix.put("serial_chunks.jsonl", _line(9, b"9"), offset=1), first)
-        self.assertEqual(fix.store.path("s1", SERIAL_FILE).read_bytes(), body)
-        with self.assertRaises(Exception) as ctx:
-            fix.put("serial_chunks.jsonl", b"x", offset=len(body) + 1)
-        self.assertEqual(ctx.exception.status, 409)
 
     def test_concurrent_distinct_files(self):
         fix = _Fixture(self)
@@ -198,8 +231,9 @@ class FileStoreBehavior(unittest.TestCase):
         for thread in threads:
             thread.join()
         for name in names:
-            self.assertEqual(receipts[name], {"version": 2, "session_id": "s1",
-                                              "file": name, "offset": len(name)})
+            self.assertEqual(receipts[name], {"version": 3, "session_id": "s1",
+                                              "file": name, "offset": len(name), "ranges": [],
+                                              "accepted_offset": 0, "accepted_length": len(name)})
             self.assertEqual(fix.store.path("s1", name).read_bytes(), name.encode())
 
 
@@ -282,6 +316,7 @@ class LiveFileHttp(unittest.TestCase):
                 if method == "PUT":
                     headers.update({"Content-Type": "application/octet-stream",
                                     "X-CAN-Offset": str(offset)})
+                    body += hashlib.sha256(body).digest()
                 conn.request(method, f"/v1/files/{session}/{SERIAL_FILE}", body, headers)
                 response = conn.getresponse()
                 payload = response.read()
@@ -299,7 +334,8 @@ class LiveFileHttp(unittest.TestCase):
                 other_put = pool.submit(request, "PUT", "b", b"other")
                 self.assertEqual(other_get.result(timeout=3)[0], 200)
                 self.assertEqual(other_put.result(timeout=3), (200, {
-                    "version": 2, "session_id": "b", "file": SERIAL_FILE, "offset": 5}))
+                    "version": 3, "session_id": "b", "file": SERIAL_FILE, "offset": 5,
+                    "ranges": [], "accepted_offset": 0, "accepted_length": 5}))
                 self.assertFalse(first.done())
                 release.set()
                 self.assertEqual(first.result(timeout=5)[1]["offset"], 6)
@@ -409,15 +445,16 @@ class LiveFileHttp(unittest.TestCase):
                 finally:
                     raw.close()
                 self.assertIn(b" 413 ", reply.split(b"\r\n", 1)[0])
-                status, _ = call("PUT", "/v1/files/s1/serial_chunks.jsonl", body=b"x",
+                status, _ = call("PUT", "/v1/files/s1/serial_chunks.jsonl",
+                                 body=b"x" + hashlib.sha256(b"x").digest(),
                                  extra={"Content-Type": "application/octet-stream",
                                         "X-CAN-Offset": "0"})
                 self.assertEqual(status, 200)
                 status, payload = call("GET", "/v1/files/s1/serial_chunks.jsonl")
                 ack = json.loads(payload)
                 self.assertEqual((status, ack), (200, {
-                    "version": 2, "session_id": "s1",
-                    "file": SERIAL_FILE, "offset": 1}))
+                    "version": 3, "session_id": "s1",
+                    "file": SERIAL_FILE, "offset": 1, "ranges": []}))
                 # Four persistent uploader connections must leave capacity for
                 # a separate status request.
                 held = []
@@ -426,7 +463,8 @@ class LiveFileHttp(unittest.TestCase):
                         peer = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
                         held.append(peer)
                         peer.request("PUT", f"/v1/files/parallel{index}/{SERIAL_FILE}",
-                                     body=b"x", headers={"Authorization": AUTH_HEADER, **IDENT,
+                                     body=b"x" + hashlib.sha256(b"x").digest(),
+                                     headers={"Authorization": AUTH_HEADER, **IDENT,
                                                          "Content-Type": "application/octet-stream",
                                                          "X-CAN-Offset": "0"})
                         response = peer.getresponse()
@@ -442,6 +480,88 @@ class LiveFileHttp(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
                 thread.join(3)
+class ParallelFileRegression(unittest.TestCase):
+    def test_http_out_of_order_digest_and_restart(self):
+        fix = _Fixture(self)
+        server = Receiver(("127.0.0.1", 0), fix.archive, "synthetic", "fixture",
+                          "fixture-user", "fixture-password", timeout=5)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        url = "/v1/files/s1/" + SERIAL_FILE
+        headers = {"Authorization": AUTH_HEADER, **IDENT,
+                   "Content-Type": "application/octet-stream"}
+        slow = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+        fast = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+
+        def call(method, body=None, offset=0):
+            fast.request(method, url, body=body,
+                         headers={**headers, "X-CAN-Offset": str(offset)})
+            response = fast.getresponse()
+            return response.status, json.loads(response.read())
+
+        try:
+            first, second = b"first-", b"second"
+            wire = first + hashlib.sha256(first).digest()
+            slow.putrequest("PUT", url)
+            for key, value in {**headers, "X-CAN-Offset": "0",
+                               "Content-Length": str(len(wire))}.items():
+                slow.putheader(key, value)
+            slow.endheaders()
+            slow.send(wire[:1])
+            status, ack = call("PUT", second + hashlib.sha256(second).digest(), len(first))
+            self.assertEqual(status, 200)
+            self.assertEqual((ack["offset"], ack["ranges"], ack["accepted_offset"],
+                              ack["accepted_length"]),
+                             (0, [{"offset": len(first), "length": len(second)}],
+                              len(first), len(second)))
+            status, _ = call("PUT", b"bad" + bytes(32), 0)
+            self.assertGreaterEqual(status, 400)
+            restarted = FileStore(fix.archive, "synthetic", "fixture")
+            self.assertEqual(restarted.status("s1", SERIAL_FILE)["ranges"], ack["ranges"])
+            self.assertEqual(restarted.status("s1", SERIAL_FILE)["offset"], 0)
+            slow.send(wire[1:])
+            response = slow.getresponse()
+            self.assertEqual(response.status, 200)
+            completed = json.loads(response.read())
+            self.assertEqual((completed["offset"], completed["ranges"]),
+                             (len(first + second), []))
+            self.assertEqual(fix.store.path("s1", SERIAL_FILE).read_bytes(), first + second)
+        finally:
+            slow.close()
+            fast.close()
+            server.shutdown()
+            server.server_close()
+            thread.join(5)
+
+    def test_legacy_prefix_hole_and_import_boundary(self):
+        fix = _Fixture(self)
+        directory = fix.store.root / "synthetic" / "fixture" / "legacy"
+        directory.mkdir(mode=0o700)
+        legacy = b"\0" * 4096 + b"historical"
+        path = directory / SERIAL_FILE
+        path.write_bytes(legacy)
+        (directory / (SERIAL_FILE + ".committed")).write_bytes(str(len(legacy)).encode())
+        status = fix.store.status("legacy", SERIAL_FILE)
+        self.assertEqual((status["offset"], status["ranges"]), (len(legacy), []))
+        fix.store.put("legacy", SERIAL_FILE, len(legacy) + 3, b"tail")
+        restarted = FileStore(fix.archive, "synthetic", "fixture")
+        self.assertEqual(restarted.status("legacy", SERIAL_FILE)["offset"], len(legacy))
+        restarted.put("legacy", SERIAL_FILE, len(legacy), b"gap")
+        self.assertEqual(path.read_bytes(), legacy + b"gaptail")
+
+        fix.put("capture.json", _capture(), session="import")
+        first, second = _line(0, b"0"), _line(1, b"1")
+        fix.put(SERIAL_FILE, second, offset=len(first), session="import")
+        importer = FileImporter(fix.archive)
+        _drain(importer)
+        with fix.archive.connect() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM raw_chunks").fetchone()[0], 0)
+        fix.put(SERIAL_FILE, first, session="import")
+        _drain(FileImporter(fix.archive))
+        with fix.archive.connect() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM raw_chunks").fetchone()[0], 2)
+
+
 
 
 class FileImporterBehavior(unittest.TestCase):

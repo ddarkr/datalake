@@ -68,6 +68,8 @@ class CrossProcessSessionReclaim(unittest.TestCase):
                 self.assertTrue(importer.reclaim_once())
                 self.assertTrue(importer.reclaim_once())
                 path = store.path("a", "serial_chunks.jsonl")
+                suffix = b"pending-after-gap"
+                store.put("a", "serial_chunks.jsonl", len(body) + 3, suffix)
                 blocks = path.stat().st_blocks
                 entered, release = ctx.Event(), ctx.Event()
                 result = ctx.Queue()
@@ -103,6 +105,13 @@ class CrossProcessSessionReclaim(unittest.TestCase):
                     self.assertEqual(process.exitcode, 0)
                     self.assertEqual(result.get(timeout=2), ("ok", True))
                     self.assertEqual(observations["same"], len(body))
+                    status = store.status("a", "serial_chunks.jsonl")
+                    self.assertEqual(status["offset"], len(body))
+                    self.assertEqual(status["ranges"], [
+                        {"offset": len(body) + 3, "length": len(suffix)}])
+                    ack = store.put("a", "serial_chunks.jsonl", len(body), b"gap")
+                    self.assertEqual(ack["offset"], len(body) + 3 + len(suffix))
+                    self.assertEqual(path.read_bytes()[len(body):], b"gap" + suffix)
                     self.assertLess(path.stat().st_blocks, blocks)
                 finally:
                     release.set()
