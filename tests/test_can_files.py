@@ -143,6 +143,14 @@ class StrictParsing(unittest.TestCase):
                             b'"vehicle_firmware":"a\\\\ud800b"}')
         self.assertTrue(ok["ready"])
 
+    def test_unicode_metadata_and_nested_surrogate(self):
+        capture = _parse_capture(_capture(firmware="v2 한글", extra={"note": ["확인"]}))
+        self.assertEqual(capture["firmware"], "v2 한글")
+        bad = (b'{"schema_version":1,"started_utc":"2026-10-04T07:24:48Z",'
+               b'"note":{"nested":"\\ud800"}}')
+        with self.assertRaises(Exception):
+            _parse_capture(bad)
+
 class FileStoreBehavior(unittest.TestCase):
     def test_configured_chunk_limit_and_recovery_after_lowering(self):
         fix = _Fixture(self)
@@ -688,6 +696,27 @@ class FileImporterBehavior(unittest.TestCase):
                 break
         self.assertEqual(fix.archive.status()["raw_chunks"], 4)
         self.assertEqual(importer.errors(), [])
+
+    def test_large_prefix_restart_and_partial_tail(self):
+        fix = _Fixture(self)
+        lines = [_line(i, b"0") for i in range(2050)]
+        partial = b"".join(lines[:-1]) + lines[-1][:-2]
+        self._session(fix, "large", [partial], capture=_capture())
+        importer = FileImporter(fix.archive)
+        self.assertTrue(importer.import_once())
+        _drain(FileImporter(fix.archive))
+        with fix.archive.connect() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM raw_chunks").fetchone()[0], 2049)
+        directory = fix.store.root / "synthetic" / "fixture" / "large"
+        complete = b"".join(lines)
+        (directory / SERIAL_FILE).write_bytes(complete)
+        (directory / (SERIAL_FILE + ".committed")).write_bytes(str(len(complete)).encode())
+        _drain(FileImporter(fix.archive))
+        with fix.archive.connect() as conn:
+            seqs = [row[0] for row in conn.execute("SELECT seq FROM raw_chunks ORDER BY seq")]
+            offset = conn.execute("SELECT file_offset FROM file_import_state").fetchone()[0]
+        self.assertEqual(seqs, list(range(2050)))
+        self.assertEqual(offset, len(complete))
 
     def test_import_cursor_failure_rolls_back_raw_and_pending(self):
         fix = _Fixture(self)

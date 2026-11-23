@@ -126,7 +126,7 @@ def _check_strings(value):
         item, depth = stack.pop()
         if depth > 256:
             raise ValueError("excessive nesting")
-        if type(item) is str:
+        if type(item) is str and not item.isascii():
             for char in item:
                 if 0xD800 <= ord(char) <= 0xDFFF:
                     raise ValueError("lone surrogate")
@@ -640,7 +640,7 @@ class FileStore:
 class FileImporter:
     """Worker-only original-file importer; construct only in the work role."""
 
-    def __init__(self, archive, max_lines=512, max_bytes=1048576):
+    def __init__(self, archive, max_lines=2048, max_bytes=1048576):
         for value in (max_lines, max_bytes):
             if type(value) is bool or not isinstance(value, int) or value < 1:
                 raise ValueError("invalid importer bounds")
