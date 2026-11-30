@@ -619,6 +619,21 @@ class FileImporterBehavior(unittest.TestCase):
         with fix.archive.connect() as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM raw_chunks").fetchone()[0], 2)
 
+    def test_idle_importer_reopens_a_session_when_its_commit_advances(self):
+        fix = _Fixture(self)
+        first, second = _line(0, b"0"), _line(1, b"1")
+        fix.put("capture.json", _capture())
+        fix.put(SERIAL_FILE, first)
+        importer = FileImporter(fix.archive)
+        _drain(importer)
+        # The same session can get more data even after an idle pass.
+        fix.put(SERIAL_FILE, second, len(first))
+        _drain(importer)
+        with fix.archive.connect() as conn:
+            self.assertEqual([row[0] for row in conn.execute("SELECT seq FROM raw_chunks ORDER BY seq")], [0, 1])
+            self.assertEqual(conn.execute("SELECT file_offset FROM file_import_state").fetchone()[0],
+                             len(first) + len(second))
+
     def test_bounded_reads_discovery_fairness_and_restart(self):
         fix = _Fixture(self)
         lines = [_line(i, b"0") for i in range(1200)]
@@ -780,12 +795,12 @@ class FileImporterBehavior(unittest.TestCase):
         fix = _Fixture(self)
         self._session(fix, "s1", [_line(0, b"0")],
                       capture=_capture(raw_hash="legacy-unchecked"))
+        importer = FileImporter(fix.archive)
         with fix.archive.connect() as conn:
             conn.execute("INSERT INTO file_import_errors VALUES(?,?,?,?,?,?,?,?)",
                          ("synthetic", "fixture", "s1", SERIAL_FILE,
                           "hash_mismatch", 1, 0, 0))
             conn.commit()
-        importer = FileImporter(fix.archive)
         self.assertTrue(importer.import_once())
         self.assertEqual(importer.errors(), [])
         self.assertEqual(fix.archive.status()["raw_chunks"], 1)
@@ -1112,6 +1127,17 @@ class FileReclaimBehavior(unittest.TestCase):
         _drain(restarted)
         self._reclaim(restarted)
         self.assertEqual(fix.archive.status()["raw_chunks"], 1)
+        # A session whose first prefix was completely reclaimed can grow again.
+        tail = _line(1, b"1").rstrip(b"\n") + b" " * 100000 + b"\n"
+        fix.put(SERIAL_FILE, tail, len(body))
+        _drain(restarted)
+        self._reclaim(restarted)
+        self.assertEqual(path.read_bytes()[len(body):], tail)
+        self.assertTrue(fix.archive.decode_once(fix.decoder))
+        self.assertEqual(fix.archive.flush_once(greptime), 1)
+        self._reclaim(restarted)
+        self.assertEqual(path.read_bytes()[len(body):], bytes(len(tail)))
+        self.assertEqual(fix.store.status("s1", SERIAL_FILE)["offset"], len(body) + len(tail))
 
     def test_acked_session_reclaims_while_another_outbox_is_pending(self):
         fix = _Fixture(self)
@@ -1270,12 +1296,12 @@ class FileReclaimBehavior(unittest.TestCase):
         fix.put("capture.json", _capture(raw_hash=hashlib.sha256(body).hexdigest(),
                                          extra={"chunks": 1, "complete": True}))
         fix.put(SERIAL_FILE, body)
+        importer = FileImporter(fix.archive)
         with fix.archive.connect() as conn:
             conn.execute("INSERT INTO file_reclaim_state "
                          "(vehicle,collector_id,session_id,reclaimed,intent_end) "
                          "VALUES(?,?,?,?,?)", ("synthetic", "fixture", "s1", 0, len(body)))
             conn.commit()
-        importer = FileImporter(fix.archive)
         _drain(importer)
         self._reclaim(importer)
         with self.assertRaises(can_files.FileRejection) as conflict:

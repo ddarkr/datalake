@@ -1,10 +1,10 @@
 """Exercise the packaged read-only receiver against isolated GreptimeDB v1.2.1.
 
-Synthetic DBC/OTLP only. Brings up a minimal File-storage Greptime plus the
-source-generated packaged receiver under a unique compose project, then proves
-offline outbox durability, substantial multi-session upload with a dense chunk,
-exact Greptime rows/dirty ACK, restart/replay dedup, and outage retention plus
-drain. Cleans up all test resources in a finally block.
+Synthetic DBC, OTLP and Pi file fixtures. Brings up a minimal File-storage
+Greptime plus the packaged receiver under a unique compose project, then proves
+offline outbox durability, multi-session uploads with a dense chunk, exact
+Greptime rows/dirty ACK, restart/replay dedup, outage retention and direct-file
+reclaim. Cleans up all test resources in a finally block.
 
 Run: python -m tests.test_can_receiver_compose
 """
@@ -36,6 +36,9 @@ REQUIRED_SOURCES = (
     "scripts/ingest/can/can_decoder.py",
     "scripts/ingest/can/can_otlp_wire.py",
     "scripts/ingest/can/can_files.py",
+    "scripts/ingest/can/can_direct.py",
+    "scripts/ingest/can/can_direct_migrate.py",
+    "scripts/ingest/can/can_direct_runner.py",
     "scripts/database/db_init.py",
     "scripts/database/greptime_preflight.py",
     "compose/can-receiver.yaml",
@@ -140,7 +143,8 @@ def main():
                             "--database", "/data/raw.sqlite3", "--dbc", "/definitions/synthetic.dbc",
                             "--definitions", "/definitions/synthetic.json",
                             "--greptime-url", greptime_url,
-                            "--greptime-db", db_name, "--worker-interval", "0.2"],
+                            "--greptime-db", db_name, "--worker-interval", "0.2",
+                            "--file-direct", "--session-workers", "2"],
                 "volumes": [str(path) + ":/definitions:ro"],
             }
             receiver["volumes"] = [str(path) + ":/definitions:ro"]
@@ -357,8 +361,9 @@ def main():
 
             # File receipt is independent of worker availability and preserves
             # a partial JSONL tail; only the worker turns it into signal rows.
+            hour_ns = 3_600_000_000_000
             meta_d = {"schema_version": 1, "vehicle": "fixture", "collector_id": "fixture",
-                      "session_id": "fixture-files", "started_ns": START_C + 1_000_000_000,
+                      "session_id": "fixture-files", "started_ns": START_C + hour_ns,
                       "vehicle_firmware": "synthetic"}
             chunks_d = [{"seq": 0, "offset_ns": 7, "phase": "capture", "data": b"t12320200\r"}]
             original = (b'{"seq":0,"t_s":0.000000007,"phase":"capture","data_b64":"' +
@@ -433,18 +438,45 @@ def main():
             events = b'{"event":"synthetic"}\n'
             put_file("events.jsonl", 0, events, events)
             assert status()["raw_chunks"] == total_chunks + OUTAGE_CHUNKS
-            original_blocks, _ = serial_state()
-            compose("start", "can-worker")
+            original_state = serial_state()
             file_expected = expect_rows([(meta_d, chunks_d)])
-            wait_for(lambda: status()["raw_chunks"] == total_chunks + OUTAGE_CHUNKS + 1
-                     and status()["pending_rows"] == 0
-                     and _count(greptime_host, auth, db_name, "vehicle_signal") ==
-                     len(expected) + len(file_expected), 120, "file import and real Greptime ACK")
-            for event_id, (event_ns, value_num, _, _, _) in file_expected.items():
-                assert _count(greptime_host, auth, db_name, "vehicle_signal",
-                              "event_id='" + event_id + "' AND event_time=" + str(event_ns)
-                              + " AND value_num=" + repr(value_num)) == 1
-            wait_for(lambda: serial_state()[0] < original_blocks, 120, "ACKed file space reclaimed")
+            event_id = next(iter(file_expected))
+            event_ns, value_num, _, _, _ = file_expected[event_id]
+            event_where = ("event_id='" + event_id + "' AND event_time=" + str(event_ns)
+                           + " AND value_num=" + repr(value_num))
+            dirty_where = ("window_start=" + str(event_ns // hour_ns * hour_ns)
+                           + " AND vehicle='fixture' AND source='can' AND decode_epoch='" + epoch + "'")
+
+            def direct_ingest_times():
+                return _rows(_sql(greptime_host, auth, db_name,
+                                  "SELECT ingest_time FROM vehicle_signal WHERE " + event_where))[1]
+
+            # Keep the real signal table writable, but force the dirty notification to fail.
+            assert _count(greptime_host, auth, db_name, "vehicle_signal_dirty", dirty_where) == 0
+            _sql(greptime_host, auth, db_name, "DROP TABLE vehicle_signal_dirty")
+            compose("start", "can-worker")
+            wait_for(direct_ingest_times, 120, "direct signal visible with dirty table unavailable")
+            wait_for(lambda: '"error":"file_downstream_failure"' in
+                     compose("logs", "--no-color", "can-worker"), 120, "direct dirty notification failed")
+            compose("stop", "can-worker")
+            before_retry = direct_ingest_times()
+            assert len(before_retry) == 1
+            direct = status()["direct_file"]
+            assert (direct["decoded_chunks"], direct["acked_bytes"], direct["reclaimed_bytes"]) == (0, 0, 0)
+            assert serial_state() == original_state
+            assert file_hash("serial_chunks.jsonl") == hashlib.sha256(original).hexdigest()
+
+            _sql(greptime_host, auth, db_name, ddls["vehicle_signal_dirty"], timeout=60)
+            compose("start", "can-worker")
+            wait_for(lambda: status()["direct_file"]["decoded_chunks"] == 1,
+                     120, "direct file replay and Greptime ACK")
+            direct = status()["direct_file"]
+            assert (direct["acked_rows"], direct["acked_bytes"]) == (len(file_expected), len(original))
+            after_retry = direct_ingest_times()
+            assert len(after_retry) == 1 and after_retry != before_retry
+            assert _count(greptime_host, auth, db_name, "vehicle_signal") == len(expected) + len(file_expected)
+            assert _count(greptime_host, auth, db_name, "vehicle_signal_dirty", dirty_where) == 1
+            wait_for(lambda: serial_state()[0] < original_state[0], 120, "ACKed file space reclaimed")
             assert serial_state()[1] < len(original)
             ack = get_file("serial_chunks.jsonl")
             assert ack["version"] == 3 and ack["offset"] == len(original) and ack["ranges"] == []
@@ -466,23 +498,26 @@ def main():
             appended_chunk = {"seq": 1, "offset_ns": 1_000_000_000,
                               "phase": "capture", "data": b"t12320200\r"}
             appended_expected = expect_rows([(meta_d, chunks_d + [appended_chunk])])
-            wait_for(lambda: status()["raw_chunks"] == total_chunks + OUTAGE_CHUNKS + 2
-                     and status()["pending_rows"] == 0
-                     and _count(greptime_host, auth, db_name, "vehicle_signal") ==
-                     len(expected) + len(appended_expected), 120, "preserved append and Greptime ACK")
-            new_id = next(iter(appended_expected.keys() - file_expected.keys()))
-            new_ns = appended_expected[new_id][0]
-            assert _count(greptime_host, auth, db_name, "vehicle_signal",
-                          "event_id='" + new_id + "' AND event_time=" + str(new_ns)) == 1
+            wait_for(lambda: status()["direct_file"]["decoded_chunks"] == 2,
+                     120, "direct file append and Greptime ACK")
+            saved = status()
+            assert saved["raw_chunks"] == total_chunks + OUTAGE_CHUNKS and saved["pending_rows"] == 0
+            assert saved["direct_file"]["isolated_sessions"] == 0
+            assert _count(greptime_host, auth, db_name, "vehicle_signal") == \
+                len(expected) + len(appended_expected)
+            for event_id, (event_ns, value_num, _, _, _) in appended_expected.items():
+                assert _count(greptime_host, auth, db_name, "vehicle_signal",
+                              "event_id='" + event_id + "' AND event_time=" + str(event_ns)
+                              + " AND value_num=" + repr(value_num)) == 1
             assert file_hash("capture.json") == hashlib.sha256(capture).hexdigest()
             assert file_hash("events.jsonl") == hashlib.sha256(events).hexdigest()
             assert get_file("capture.json")["offset"] == len(capture)
             assert get_file("events.jsonl")["offset"] == len(events)
-            print("direct files: worker-off durable ACK, partial restart/replay, exact ns and real Greptime ACK passed")
+            print("direct files: durable receipt, dirty-failure replay without duplicates, exact ns and reclaim passed")
 
             print("split receiver+worker: offline durability, %d chunks/%d rows, dense resume,"
                   " real greptime rows/dirty ACK, restart dedup, outage retention+drain passed"
-                  % (total_chunks + OUTAGE_CHUNKS + 1, len(expected) + len(file_expected)))
+                  % (total_chunks + OUTAGE_CHUNKS, len(expected)))
             print("sources: " + ",".join(REQUIRED_SOURCES))
             print("images: " + GREPTIME_IMAGE + "," + RECEIVER_IMAGE)
             print("command: python -m tests.test_can_receiver_compose")

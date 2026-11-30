@@ -24,7 +24,7 @@
 
 | 경로 | 책임 |
 | --- | --- |
-| `scripts/ingest/can/` | 서버 CAN OTLP 수신, SQLite 원본 보관, 해석·wire 계약 |
+| `scripts/ingest/can/` | 서버 CAN v3 파일 수신·직접 디코드·회수, 레거시 OTLP/SQLite 처리, wire 계약 |
 | `scripts/ingest/fleet_recorder.py` | Fleet ZMQ 수신과 영속 전송 대기열 |
 | `scripts/vehicle/` | 차량 정의 준비와 VSS 수집 |
 | `scripts/vehicle/raw/` | SocketCAN 원본 기록, MF4 검증·업로드·재해석 |
@@ -36,7 +36,7 @@
 
 `scripts`는 Python namespace package입니다. 저장소 루트에서 `python -m scripts.<도메인>.<모듈>`로 실행하며, 로컬 모듈은 같은 정규 경로로 import합니다. 컨테이너도 `/app/scripts/`에 같은 구조를 마운트하고 `/app`에서 실행합니다. 파일 직접 실행이나 이전 평탄 경로는 지원하지 않습니다. 예를 들어 CAN 상태 조회는 `python -m scripts.ingest.can.can_receiver status --database /private/path/raw.sqlite3`입니다.
 
-테스트는 루트에서 `python -m tests.test_can_receiver`처럼 실행합니다. 배터리 계산 모듈은 DB·수집기를 import하지 않으며 `battery_runtime`이 조회·분석·저장을 연결합니다. SocketCAN/MF4 원본 경로와 서버 CAN/SQLite 원본 경로는 별도 계약입니다.
+테스트는 루트에서 `python -m tests.test_can_receiver`처럼 실행합니다. 배터리 계산 모듈은 DB·수집기를 import하지 않으며 `battery_runtime`이 조회·분석·저장을 연결합니다. 차량의 SocketCAN/MF4, 서버의 Pi v3 원본 파일, 레거시 CAN OTLP/SQLite는 별도 계약입니다.
 
 ### CAN 성능 회귀 검사
 
@@ -198,11 +198,21 @@ CAN receiver의 합성 회귀는 `python -m pip install cantools==40.7.1 opentel
 
 `python -m tests.test_can_raw_cache`는 별도 `PYTHONPATH` 설정 없이 실행합니다. 큰 청크와 여러 짧은 세션의 바이트 예산·지속 수신, 미ACK·다중 epoch·partial 재시작 보존을 확인하며 CI에서도 실행합니다. `python -m tests.test_database`는 집계 metadata 오류의 raw 조회 차단을, `python -m tests.test_dashboards`는 대시보드 SQL 회귀를 검사합니다.
 
-`python -m unittest tests.test_can_files`는 세션 간 병렬 수신과 같은 세션의 순서·용량 보호, 파일 편입, 미ACK 원본 보존, ACK 후 Linux 공간 회수, 재전송, 오류·재시작과 기존 회수 기록의 보호 경계를 검사합니다. `python -m tests.test_can_receiver_compose`는 격리 GreptimeDB에서 실제 적재 후 회수와 추가 수신을 확인합니다.
+`python -m unittest tests.test_can_files`는 v3 수신 범위·세션 잠금·재전송과 전환 전 레거시 편입·회수 경계를 검사합니다. `python -m tests.test_can_receiver_compose`는 격리 GreptimeDB에서 Compose 기본 직접 worker와 레거시 OTLP, 실제 signal·dirty ACK 뒤 회수와 추가 수신을 확인합니다.
+
+Compose `can-worker`는 기본 `work --file-direct`이며, 독립 세션은 여러 프로세스가 처리하되 같은 세션에는 동시에 한 작업만 배정합니다. 입력은 연속 수신 prefix의 완성된 줄까지입니다. 전체 signal·dirty ACK 뒤 `.decode.json`을 원자적으로 저장한 다음에만 원본을 회수합니다. checkpoint 앞의 실패는 같은 PK·시간·event ID로 replay하고, checkpoint 뒤의 실패는 이미 완료된 구간을 재해석하지 않고 회수만 이어갑니다. 마커가 없는 레거시 importer와 `/v1/logs`의 SQLite decode/outbox 경로는 직접 worker와 구분합니다.
+
+```bash
+python -m unittest tests.test_can_direct tests.test_can_direct_migrate
+```
+
+offline 회귀는 합성 v3 파일의 ACK·checkpoint·재시작 순서, 세션 간 실제 병렬 실행, Linux hole punching 및 전환 전 legacy 데이터의 offline preflight를 다룹니다. 레거시 `work --no-file-import`는 마커 전 decode/outbox drain용이며, import cursor 불일치나 미완료 punch는 기존 레거시 importer/reclaimer에서 먼저 해결합니다. 활성 epoch와 정의를 바꾸거나 복구된 prefix를 재해석하지 않습니다. 자세한 [전환·복구 절차](operations.md#기존-can-볼륨의-직접-파일-처리-전환)를 따릅니다.
+
+`status.direct_file`은 마커가 있을 때만 나타나며 파일 모드 checkpoint의 집계입니다. storage-metrics의 기존 archive counter와 `can-backup` 통계로는 직접 파일 진행량을 알 수 없습니다(unknown). `can-backup`에는 `/data/files`나 그 checkpoint가 없으며, 직접 복구는 별도 오프라인 전체 볼륨 백업과 identity 검증이 필요합니다.
 
 `python -m unittest tests.test_can_session_reclaim_process`는 별도 프로세스의 원본 회수 중 같은 세션은 보호되고 다른 세션은 저장되는지 실제 Linux 잠금과 hole punching으로 검사합니다.
 
-Compose CI의 CAN 성능 비교는 base/head 커밋을 검증한 뒤 CAN 구현·관련 테스트·벤치 도구/의존성·패키지 초기화 파일·workflow 변경에만 실행합니다. 무관한 변경은 `not-applicable` artifact를 남기고 의존성 설치와 baseline 추출·벤치를 건너뜁니다. 잘못되거나 없는 커밋은 실패하며, 최초 push의 0 SHA만 baseline 없음으로 처리합니다. `python -m tests.test_can_decode_benchmark`는 임시 Git 저장소에서 실제 workflow 셸을 실행해 이 경계를 검사합니다.
+Compose CI의 CAN 성능 비교는 base/head 커밋을 검증한 뒤 CAN 구현·관련 테스트·벤치 도구/의존성·패키지 초기화 파일·workflow 변경에만 실행합니다. `scripts/ingest/can/*`와 `tests/test_can*`는 직접 worker·migration 파일도 포함하지만, 이 벤치 자체는 레거시 SQLite `Archive.decode_once()` 비교이며 직접 파일 처리율을 재지 않습니다. 무관한 변경은 `not-applicable` artifact를 남기고 의존성 설치와 baseline 추출·벤치를 건너뜁니다. 잘못되거나 없는 커밋은 실패하며, 최초 push의 0 SHA만 baseline 없음으로 처리합니다. `python -m tests.test_can_decode_benchmark`는 임시 Git 저장소에서 실제 workflow 셸을 실행해 이 경계를 검사합니다.
 
 `python -m tests.test_can_http_deadline`은 실제 loopback HTTP에서 요청별 절대
 deadline, 같은 keep-alive socket의 timeout 초과 재사용, 느린 client 종료와
@@ -221,7 +231,7 @@ SHA-256, CPU/wall 시간과 전체 child peak RSS를 비교합니다.
 `python -m unittest tests.test_can_prefetch`는 세션 간 도착 순서, byte/page 경계,
 부분 decode 재개와 cursor 충돌 시 rollback을 검사합니다.
 `python -m unittest discover -s tests -p test_can_processes.py`는 분리된 `serve`·`work` 실프로세스로 독립 기동·순서 무관 처리·worker 중복/`re-decode` 상호배제·역할 lock·종료 내구성을 검사합니다.
-`python -m unittest discover -s tests -p test_can_files.py`는 파일 범위의 내구성 ACK·중단 재개·인증/경로 경계와 worker 편입·기존 OTLP 중복 제거를 검사합니다. Pi 저장소의 `can_collection.test_go_runtime`은 실제 Go 파일 uploader를 이 receiver/importer에 연결합니다.
+Pi 저장소의 `can_collection.test_go_runtime`은 실제 Go v3 uploader를 서버 receiver에 연결해 upstream 프로토콜 계약을 검사합니다. 이 전환은 Pi wire나 저장 후 ACK를 변경하지 않으며, 합성 검사 추가로 운영 배포·재기동 또는 처리율 검증이 이루어진 것은 아닙니다.
 `python tools/benchmark_can_decode.py --baseline-root <변경 전 checkout>
 --cases xsession_contig,xsession_roundrobin,xsession_uneven --chunks 12000
 --repeats 3`으로 1/4/100/400개 세션의 실제 읽기 증폭과 처리 시간을 비교합니다.

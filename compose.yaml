@@ -996,7 +996,7 @@ services:
     profiles:
     - can-receiver
     labels:
-      datalake.can-receiver-revision: '31'
+      datalake.can-receiver-revision: '33'
     volumes:
     - receiver-venv:/opt/venv
     - receiver-code:/app
@@ -1009,10 +1009,16 @@ services:
       target: /source/can_otlp_wire.py
     - source: can_files_py
       target: /source/can_files.py
+    - source: can_direct_py
+      target: /source/can_direct.py
+    - source: can_direct_migrate_py
+      target: /source/can_direct_migrate.py
+    - source: can_direct_runner_py
+      target: /source/can_direct_runner.py
     command:
     - /bin/sh
     - -ec
-    - 'mkdir -p /app/scripts/ingest/can; cp /source/can_receiver.py /source/can_decoder.py /source/can_otlp_wire.py /source/can_files.py /app/scripts/ingest/can/; chmod 0444 /app/scripts/ingest/can/can_receiver.py /app/scripts/ingest/can/can_decoder.py /app/scripts/ingest/can/can_otlp_wire.py /app/scripts/ingest/can/can_files.py; printf ''%s'' ''cantools==40.7.1 opentelemetry-proto==1.38.0'' > /tmp/.can_receiver_want; if test -f /opt/venv/.can_receiver_ready && cmp -s /tmp/.can_receiver_want /opt/venv/.can_receiver_ready; then exit 0; fi; python3 -m venv --clear /opt/venv && /opt/venv/bin/pip install --no-cache-dir --only-binary=:all: cantools==40.7.1 opentelemetry-proto==1.38.0 && cp /tmp/.can_receiver_want /opt/venv/.can_receiver_ready'
+    - 'mkdir -p /app/scripts/ingest/can; cp /source/can_receiver.py /source/can_decoder.py /source/can_otlp_wire.py /source/can_files.py /source/can_direct.py /source/can_direct_migrate.py /source/can_direct_runner.py /app/scripts/ingest/can/; chmod 0444 /app/scripts/ingest/can/can_receiver.py /app/scripts/ingest/can/can_decoder.py /app/scripts/ingest/can/can_otlp_wire.py /app/scripts/ingest/can/can_files.py /app/scripts/ingest/can/can_direct.py /app/scripts/ingest/can/can_direct_migrate.py /app/scripts/ingest/can/can_direct_runner.py; printf ''%s'' ''cantools==40.7.1 opentelemetry-proto==1.38.0'' > /tmp/.can_receiver_want; if test -f /opt/venv/.can_receiver_ready && cmp -s /tmp/.can_receiver_want /opt/venv/.can_receiver_ready; then exit 0; fi; python3 -m venv --clear /opt/venv && /opt/venv/bin/pip install --no-cache-dir --only-binary=:all: cantools==40.7.1 opentelemetry-proto==1.38.0 && cp /tmp/.can_receiver_want /opt/venv/.can_receiver_ready'
     restart: 'no'
   can-receiver:
     image: ${CAN_RECEIVER_IMAGE:-python:3.12.8-slim-bookworm}
@@ -1022,7 +1028,7 @@ services:
       can-receiver-deps:
         condition: service_completed_successfully
     labels:
-      datalake.can-receiver-revision: '31'
+      datalake.can-receiver-revision: '33'
     user: 10001:10001
     read_only: true
     tmpfs:
@@ -1042,6 +1048,7 @@ services:
       CAN_OTLP_PASSWORD: ${CAN_OTLP_PASSWORD:-}
       CAN_VEHICLE: ${CAN_VEHICLE:-}
       CAN_COLLECTOR_ID: ${CAN_COLLECTOR_ID:-}
+      CAN_FILE_ISOLATE: ${CAN_FILE_ISOLATE:-}
     working_dir: /app
     command:
     - /opt/venv/bin/python
@@ -1072,7 +1079,7 @@ services:
       can-receiver-deps:
         condition: service_completed_successfully
     labels:
-      datalake.can-receiver-revision: '31'
+      datalake.can-receiver-revision: '33'
     user: 10001:10001
     read_only: true
     tmpfs:
@@ -1093,6 +1100,7 @@ services:
       GREPTIME_DB: ${GREPTIME_DB:-}
       GREPTIME_USER: ${GREPTIME_USER:-}
       GREPTIME_PASSWORD: ${GREPTIME_PASSWORD:-}
+      CAN_FILE_ISOLATE: ${CAN_FILE_ISOLATE:-}
       CAN_OUTBOX_HIGH_ROWS: ${CAN_OUTBOX_HIGH_ROWS:-20000}
       CAN_OUTBOX_LOW_ROWS: ${CAN_OUTBOX_LOW_ROWS:-15000}
       CAN_OUTBOX_HIGH_BYTES: ${CAN_OUTBOX_HIGH_BYTES:-33554432}
@@ -1103,6 +1111,9 @@ services:
     - -m
     - scripts.ingest.can.can_receiver
     - work
+    - --file-direct
+    - --session-workers
+    - ${CAN_FILE_WORKERS:-4}
     - --database
     - /data/raw.sqlite3
     - --raw-cache-mib
@@ -36369,6 +36380,7 @@ configs:
       import argparse
       import base64
       from collections import deque
+      from concurrent.futures import ThreadPoolExecutor
       import contextlib
       import datetime
       import fcntl
@@ -36834,12 +36846,13 @@ configs:
           return "'" + value.replace("'", "''") + "'"
 
 
-      def _dirty_inserts(rows, received_at):
-          """One INSERT row per affected hour bucket: original event_time floor, stable generation, single notify time.
+      def _dirty_inserts(rows, received_at, *, nonce=b""):
+          """One INSERT row per affected hour bucket with a single notification time.
 
           Generation is sha256 over the sorted ACKed canonical row_json bytes in the
           bucket (exact identities AND content): a same-PK value/quality/unit
           correction changes the hash, while an identical replay reproduces it.
+          A nonce makes a new publication distinct from a prior ACK-lost attempt.
           """
           buckets = {}
           for canonical, row in rows:
@@ -36847,7 +36860,7 @@ configs:
               buckets.setdefault(key, []).append(canonical)
           statements = []
           for (window_ns, vehicle, source, epoch), canonicals in sorted(buckets.items()):
-              digest = hashlib.sha256()
+              digest = hashlib.sha256(nonce)
               for canonical in sorted(canonicals):
                   digest.update(canonical.encode())
                   digest.update(b"\0")
@@ -36898,6 +36911,8 @@ configs:
               self.decode_ready = threading.Event()
               self.upload_ready = threading.Event()
               self._stages = StageStats(enabled=False)
+              self._fresh_dirty_generation = False
+              self._isolated_session = None
 
           def set_stage_instrumentation(self, enabled):
               """Optional bounded in-process stage timing; off by default, no labels."""
@@ -36952,6 +36967,8 @@ configs:
                   return 0
               removed = 0
               with self.connect() as conn:
+                  if conn.execute("SELECT 1 FROM outbox LIMIT 1").fetchone() is not None:
+                      return 0
                   conn.execute("BEGIN IMMEDIATE")
                   if conn.execute("SELECT 1 FROM outbox LIMIT 1").fetchone() is not None:
                       return 0
@@ -36961,6 +36978,8 @@ configs:
                   retained_bytes = conn.execute(
                       "SELECT value FROM archive_meta WHERE key='raw_bytes'").fetchone()[0]
                   retry_bytes = self.max_database_bytes // 4
+                  isolated = self._isolated_session or ()
+                  exclude = "WHERE (s.vehicle,s.collector_id,s.session_id)<>(?,?,?) " if isolated else ""
                   # Keep the usual 10k/session tail first; its aggregate payload must
                   # also fit the cache, including tails from many short sessions.
                   for tail in (10000, 0):
@@ -36970,29 +36989,31 @@ configs:
                           "SELECT s.id,MIN(MIN(d.next_seq),s.next_seq-?) AS stop "
                           "FROM sessions s JOIN decode_states d ON d.session=s.id "
                           "LEFT JOIN raw_pruned p ON p.session=s.id "
-                          "GROUP BY s.id HAVING COUNT(*)=? AND stop>COALESCE(MAX(p.next_seq),0)", (tail, epochs)).fetchall()
+                          f"{exclude}GROUP BY s.id HAVING COUNT(*)=? AND stop>COALESCE(MAX(p.next_seq),0)",
+                          (tail, *isolated, epochs)).fetchall()
                       for session, stop in candidates:
                           if tail == 0 and retained_bytes <= retry_bytes:
                               break
                           rows = conn.execute(
-                              "SELECT id,seq,length(data) FROM raw_chunks WHERE session=? AND seq<? "
+                              "SELECT seq,length(data) FROM raw_chunks WHERE session=? AND seq<? "
                               "ORDER BY seq LIMIT ?", (session, stop, limit - removed)).fetchall()
                           if tail == 0:
                               needed = retained_bytes - retry_bytes
                               prefix = []
                               for row in rows:
                                   prefix.append(row)
-                                  needed -= row[2]
+                                  needed -= row[1]
                                   if needed <= 0:
                                       break
                               rows = prefix
                           if not rows:
                               continue
-                          conn.executemany("DELETE FROM raw_chunks WHERE id=?", [(r[0],) for r in rows])
+                          conn.execute("DELETE FROM raw_chunks WHERE session=? AND seq BETWEEN ? AND ?",
+                                       (session, rows[0][0], rows[-1][0]))
                           conn.execute(
                               "INSERT INTO raw_pruned VALUES(?,?) ON CONFLICT(session) DO UPDATE SET "
-                              "next_seq=MAX(next_seq,excluded.next_seq)", (session, rows[-1][1] + 1))
-                          freed = sum(r[2] for r in rows)
+                              "next_seq=MAX(next_seq,excluded.next_seq)", (session, rows[-1][0] + 1))
+                          freed = sum(r[1] for r in rows)
                           _meta_bump(conn, "pruned_chunks", len(rows))
                           _meta_bump(conn, "raw_bytes", -freed)
                           retained_bytes -= freed
@@ -37294,11 +37315,38 @@ configs:
                       self._decode_prefetch_limit = max(1, len(staged))
                   return 0
               json_start = time.monotonic() if timing else 0.0
-              for _, _, work in staged:
-                  work["canonicals"] = [_json(row) for row in work["rows"]]
+              order, outbox, states = {}, [], []
+              for raw, _, work in staged:
+                  order.setdefault(raw["session"], []).append((raw, work))
+                  outbox.extend((row["event_id"], decoder.epoch, _json(row)) for row in work["rows"])
+              partial, completed = None, []
+              for session, entries in order.items():
+                  first_work = entries[0][1]
+                  base = (first_work["anchor"]["rows"] if first_work["anchor"] else 0) + first_work["emitted"]
+                  last_raw, last_work = entries[-1]
+                  if not last_work["done"]:
+                      merged = dict(last_work["carried"])
+                      for key, value in last_work["counts"].items():
+                          merged[key] = value if key == "tail_bytes" else merged.get(key, 0) + value
+                      partial = (session, decoder.epoch, last_raw["seq"], _json(last_work["state"]),
+                                 _json(merged), last_work["emitted"] + len(last_work["rows"]))
+                      entries = entries[:-1]
+                  else:
+                      completed.append((session, decoder.epoch))
+                  if entries:
+                      raw, work = entries[-1]
+                      count = sum(len(work["rows"]) for _, work in entries)
+                      states.append((session, decoder.epoch, raw["seq"] + 1, _json(work["state"]),
+                                     _json(work["totals"]), base + count))
+              # Stay below SQLite's historical 999-bind limit and prepare outside the writer lock.
+              inserts = []
+              for i in range(0, len(outbox), 256):
+                  batch = outbox[i:i + 256]
+                  inserts.append(("INSERT INTO outbox(event_id,epoch,row_json) VALUES " +
+                                  ",".join(["(?,?,?)"] * len(batch)), tuple(v for row in batch for v in row)))
               if timing:
                   self.observe_stage("json_prepare", time.monotonic() - json_start)
-              staged_bytes = sum(len(c.encode()) for _, _, work in staged for c in work["canonicals"])
+              staged_bytes = sum(len(canonical.encode()) for _, _, canonical in outbox)
               self.reserve(staged_bytes + len(staged) * 512 + staged_bytes // 4)
               commit_start = time.monotonic() if timing else 0.0
               with self.connect() as conn:
@@ -37306,9 +37354,6 @@ configs:
                   # Validate each touched session ONCE before any writes, against
                   # the state read in the prefetch pass (not an empty default):
                   # staged same-session writes are ours, not an external race.
-                  order = {}
-                  for raw, chunk, work in staged:
-                      order.setdefault(raw["session"], []).append((raw, work))
                   for session, entries in order.items():
                       first_raw, first_work = entries[0]
                       before = anchors[session]
@@ -37332,45 +37377,26 @@ configs:
                           elif current is not None and current["seq"] != first_raw["seq"]:
                               conn.execute("DELETE FROM decode_partial WHERE session=? AND epoch=?",
                                            (session, decoder.epoch))
-                  # Outbox stays in staged (global raw arrival) order; per-chunk
-                  # cursor writes collapse to the last done entry plus one trailing
-                  # partial entry per session. Only the batch-final entry can be
-                  # partial (it ends staging), so the last entry's own carried
-                  # counts are exactly the resume prefix, never an earlier chunk's.
-                  conn.executemany(
-                      "INSERT INTO outbox(event_id,epoch,row_json) VALUES(?,?,?)",
-                      [(row["event_id"], decoder.epoch, canonical) for _, _, work in staged
-                       for row, canonical in zip(work["rows"], work["canonicals"])],
-                  )
-                  total_rows = 0
-                  for session, entries in order.items():
-                      first_work = entries[0][1]
-                      base = (first_work["anchor"]["rows"] if first_work["anchor"] else 0) + first_work["emitted"]
-                      done_entries = [(raw, work) for raw, work in entries if work["done"]]
-                      if done_entries:
-                          last_raw, last_work = done_entries[-1]
-                          done_count = sum(len(work["rows"]) for _, work in done_entries)
-                          conn.execute(
-                              "INSERT INTO decode_states VALUES(?,?,?,?,?,?) ON CONFLICT(session,epoch) DO UPDATE SET "
-                              "next_seq=excluded.next_seq,state_json=excluded.state_json,counts_json=excluded.counts_json,rows=excluded.rows",
-                              (session, decoder.epoch, last_raw["seq"] + 1, _json(last_work["state"]), _json(last_work["totals"]), base + done_count),
-                          )
-                      last_raw, last_work = entries[-1]
-                      if not last_work["done"]:
-                          merged = dict(last_work["carried"])
-                          for key, value in last_work["counts"].items():
-                              merged[key] = value if key == "tail_bytes" else merged.get(key, 0) + value
-                          conn.execute(
-                              "INSERT INTO decode_partial VALUES(?,?,?,?,?,?) ON CONFLICT(session,epoch) DO UPDATE SET "
-                              "seq=excluded.seq,state_json=excluded.state_json,counts_json=excluded.counts_json,rows_emitted=excluded.rows_emitted",
-                              (session, decoder.epoch, last_raw["seq"], _json(last_work["state"]), _json(merged), last_work["emitted"] + len(last_work["rows"])),
-                          )
-                      else:
-                          conn.execute("DELETE FROM decode_partial WHERE session=? AND epoch=?",
-                                       (session, decoder.epoch))
-                      total_rows += sum(len(work["rows"]) for _, work in entries)
-                  _outbox_bump(conn, total_rows, staged_bytes)
-                  _meta_bump(conn, "decoded_rows_total", total_rows)
+                  # Insert in the staged global arrival order. Cursor and partial
+                  # writes still share the transaction with every result row.
+                  for sql, params in inserts:
+                      conn.execute(sql, params)
+                  if states:
+                      conn.executemany(
+                          "INSERT INTO decode_states VALUES(?,?,?,?,?,?) ON CONFLICT(session,epoch) DO UPDATE SET "
+                          "next_seq=excluded.next_seq,state_json=excluded.state_json,counts_json=excluded.counts_json,rows=excluded.rows",
+                          states,
+                      )
+                  if partial is not None:
+                      conn.execute(
+                          "INSERT INTO decode_partial VALUES(?,?,?,?,?,?) ON CONFLICT(session,epoch) DO UPDATE SET "
+                          "seq=excluded.seq,state_json=excluded.state_json,counts_json=excluded.counts_json,rows_emitted=excluded.rows_emitted",
+                          partial,
+                      )
+                  if completed:
+                      conn.executemany("DELETE FROM decode_partial WHERE session=? AND epoch=?", completed)
+                  _outbox_bump(conn, len(outbox), staged_bytes)
+                  _meta_bump(conn, "decoded_rows_total", len(outbox))
                   for session in order:
                       _reconcile_pending_session(conn, decoder.epoch, session)
                   _meta_set(conn, "last_decode_ns", time.time_ns())
@@ -37453,7 +37479,10 @@ configs:
               if timing:
                   self.observe_stage("signal_ack", time.monotonic() - signal_start)
               received_at = _ns_timestamp(time.time_ns())
-              statements = _dirty_inserts(rows, received_at)
+              # Direct file and OTLP writers share dirty keys even across sessions.
+              # A retry must not restore a generation that was already applied.
+              nonce = os.urandom(16) if self._fresh_dirty_generation else b""
+              statements = _dirty_inserts(rows, received_at, nonce=nonce)
               dirty = encode_body('INSERT INTO "vehicle_signal_dirty" '
                                   '("window_start","vehicle","source","decode_epoch","generation","received_at") VALUES '
                                   + ",".join(statements))
@@ -37468,10 +37497,15 @@ configs:
                   self.observe_stage("dirty_ack", time.monotonic() - dirty_start)
               now = time.time_ns()
               freed_bytes = sum(len(canonical.encode()) for _, canonical, _ in chosen)
+              deletes = []
+              for i in range(0, len(chosen), 512):
+                  ids = tuple(ident for ident, _, _ in chosen[i:i + 512])
+                  deletes.append(("DELETE FROM outbox WHERE id IN (" + ",".join(["?"] * len(ids)) + ")", ids))
               flush_start = time.monotonic() if timing else 0.0
               with self.connect() as conn:
                   conn.execute("BEGIN IMMEDIATE")
-                  conn.executemany("DELETE FROM outbox WHERE id=?", [(ident,) for ident, _, _ in chosen])
+                  for sql, ids in deletes:
+                      conn.execute(sql, ids)
                   _outbox_bump(conn, -len(chosen), -freed_bytes)
                   _meta_bump(conn, "acked_rows_total", len(chosen))
                   _meta_set(conn, "last_full_ack_ns", now)
@@ -37577,8 +37611,32 @@ configs:
           return "decode_failure"
 
 
+      def _read_file_mode(path):
+          from scripts.ingest.can.can_direct_migrate import read_file_mode
+          from scripts.ingest.can.can_receiver import ConfigurationError as MigrationError
+
+          try:
+              mode = read_file_mode(path)
+          except MigrationError as exc:
+              # Running with python -m gives this module a separate __main__ identity.
+              raise ConfigurationError(str(exc)) from None
+          if mode is not None:
+              return mode["epoch"], tuple(mode["isolated"]) if "isolated" in mode else None
+          return None
+
+
+      def _configured_isolated():
+          from scripts.ingest.can.can_direct_migrate import parse_isolated
+          from scripts.ingest.can.can_receiver import ConfigurationError as MigrationError
+
+          try:
+              return parse_isolated(os.environ.get("CAN_FILE_ISOLATE", ""))
+          except MigrationError as exc:
+              raise ConfigurationError(str(exc)) from None
+
+
       def archive_status(path, detail=False):
-          """Default status serves durable counters only: no decode/session/raw scans.
+          """Legacy default status serves durable counters only: no decode/session/raw scans.
 
           Per-epoch rows carry the explicit selected active_epoch (register_epoch
           writes archive_meta.active_epoch; never the latest-rowid heuristic).
@@ -37590,6 +37648,7 @@ configs:
           detail=True adds one per-epoch counts_json pass. Complexity: O(E) default
           (E = retained epoch count), O(E + S*E) detailed; session/raw history
           growth never changes default cost.
+          A file-mode marker enables a separate aggregate over direct checkpoints.
           """
           path = _archive_path(path)
           uri = path.as_uri() + "?mode=ro"
@@ -37662,6 +37721,12 @@ configs:
               facts["disk_free_bytes"] = shutil.disk_usage(path.parent).free
           except OSError:
               pass
+          mode = _read_file_mode(path)
+          if mode is not None:
+              from scripts.ingest.can.can_direct_runner import file_status
+
+              epoch, isolated = mode
+              facts["direct_file"] = {**file_status(path.parent / "files", isolated=isolated), "epoch": epoch}
           return facts
 
       def validate_row(row):
@@ -37961,6 +38026,7 @@ configs:
               self._decode_paused = False
               self.importer = importer
               self.stop_event = threading.Event()
+              self.failed = False
 
           def notify_decode(self):
               """Room freed or new raw may exist: wake the decode loop for one recheck."""
@@ -38060,11 +38126,20 @@ configs:
 
 
           def run(self):
-              threads = [threading.Thread(target=self._upload, name="can-archive-uploader", daemon=True)]
+              def guarded(loop):
+                  try:
+                      loop()
+                  except BaseException:
+                      # Let the supervisor drain both roles, without a raw traceback.
+                      self.failed = True
+                      self.stop_event.set()
+
+              threads = [threading.Thread(target=guarded, args=(self._upload,),
+                                          name="can-archive-uploader", daemon=True)]
               if self.importer is not None:
                   threads.extend((
-                      threading.Thread(target=self._import, name="can-file-importer", daemon=True),
-                      threading.Thread(target=self._reclaim, name="can-file-reclaimer", daemon=True),
+                      threading.Thread(target=guarded, args=(self._import,), name="can-file-importer", daemon=True),
+                      threading.Thread(target=guarded, args=(self._reclaim,), name="can-file-reclaimer", daemon=True),
                   ))
               started = []
               try:
@@ -38099,6 +38174,8 @@ configs:
                           # frontier, so an accept commit landing between the empty
                           # read and the clear still wakes us (no lost wakeup).
                           self._wait_queue(self.archive.decode_ready, self._has_pending)
+              except BaseException:
+                  self.failed = True
               finally:
                   self.stop_event.set()
                   # Keep archive ownership until all in-flight work, including HTTP ACKs, ends.
@@ -38126,6 +38203,12 @@ configs:
               with archive.connect() as conn:
                   if conn.execute("SELECT 1 FROM sessions WHERE vehicle<>? OR collector_id<>? LIMIT 1", (self.vehicle, self.collector_id)).fetchone():
                       raise ConfigurationError("archive_identity_conflicts_with_configuration")
+              configured = _configured_isolated()
+              mode = _read_file_mode(archive.path)
+              isolated = configured if mode is None else mode[1]
+              if configured is not None and configured != isolated:
+                  raise ConfigurationError("file_mode_isolation_conflict")
+              archive._isolated_session = isolated
               self.expected_auth = (user + ":" + password).encode()
               self.read_timeout = timeout
               self._slots = threading.BoundedSemaphore(concurrency)
@@ -38331,6 +38414,9 @@ configs:
                       raise Rejection(400, "invalid_otlp") from None
                   if meta["vehicle"] != self.server.vehicle or meta["collector_id"] != self.server.collector_id:
                       raise Rejection(403, "identity_mismatch")
+                  isolated = self.server.archive._isolated_session
+                  if isolated is not None and isolated == (meta["vehicle"], meta["collector_id"], meta["session_id"]):
+                      raise Rejection(409, "session_isolated")
                   self.server.archive.accept(meta, chunks)
                   self.reply(200, success_response(), protobuf=True)
               except Rejection as exc:
@@ -38365,6 +38451,9 @@ configs:
                       raise Rejection(403, "identity_mismatch")
                   if vehicles[0] != self.server.vehicle or collectors[0] != self.server.collector_id:
                       raise Rejection(403, "identity_mismatch")
+                  isolated = self.server.archive._isolated_session
+                  if put and isolated is not None and isolated == (vehicles[0], collectors[0], session_id):
+                      raise Rejection(409, "session_isolated")
                   if self.headers.get_all("Transfer-Encoding") or self.headers.get_all("Content-Encoding"):
                       raise Rejection(400, "invalid_content_encoding")
                   if not put:
@@ -38495,44 +38584,90 @@ configs:
                   or not 1 <= args.outbox_limit <= 20000 or args.max_body_bytes < 1
                   or not math.isfinite(retry_interval) or retry_interval <= 0):
               raise ConfigurationError("invalid_receiver_limits")
+          if args.session_workers < 1:
+              raise ConfigurationError("invalid_session_workers")
           _check_watermarks(args.outbox_high_rows, args.outbox_low_rows,
                             args.outbox_high_bytes, args.outbox_low_bytes)
           db_user, db_password = _credentials("GREPTIME")
           from scripts.ingest.can.can_decoder import Decoder
-          decoder = Decoder(args.dbc, args.definitions)
-          greptime = Greptime(args.greptime_url, args.greptime_db, db_user, db_password,
-                              args.greptime_timeout, args.max_body_bytes)
+          connection = (args.greptime_url, args.greptime_db, db_user, db_password,
+                        args.greptime_timeout, args.max_body_bytes)
+          greptime = Greptime(*connection)
           with _role_archive(args, worker_locks) as archive:
+              if not args.file_direct and _read_file_mode(archive.path) is not None:
+                  raise ConfigurationError("archive_requires_file_direct")
+              decoder = Decoder(args.dbc, args.definitions)
+              importer = None
+              if args.file_direct:
+                  from scripts.ingest.can.can_direct_migrate import prepare_file_mode
+                  from scripts.ingest.can.can_direct_runner import run_files
+                  from scripts.ingest.can.can_receiver import ConfigurationError as MigrationError
+
+                  try:
+                      prepare_file_mode(archive, decoder, isolated=_configured_isolated())
+                  except MigrationError as exc:
+                      raise ConfigurationError(str(exc)) from None
+                  mode = _read_file_mode(archive.path)
+                  if mode is None:
+                      raise ConfigurationError("file_mode_invalid_marker")
+                  _, archive._isolated_session = mode
+                  archive._fresh_dirty_generation = True
               archive.register_epoch(decoder)
+              if not args.file_direct and not args.no_file_import:
+                  importer = FileImporter(archive)
               worker = Worker(archive, decoder, greptime, args.worker_interval, args.outbox_limit, args.max_body_bytes,
                               high_rows=args.outbox_high_rows, low_rows=args.outbox_low_rows,
                               high_bytes=args.outbox_high_bytes, low_bytes=args.outbox_low_bytes,
-                              retry_interval=retry_interval, importer=FileImporter(archive))
+                              retry_interval=retry_interval, importer=importer)
               previous_term = signal.getsignal(signal.SIGTERM)
               previous_int = signal.getsignal(signal.SIGINT)
+              stop_requested = False
 
               def _stop(signum, frame):
-                  worker.stop_event.set()
+                  # Do not re-enter an Event or Condition lock from a signal handler.
+                  nonlocal stop_requested
+                  stop_requested = True
               signal.signal(signal.SIGTERM, _stop)
               signal.signal(signal.SIGINT, _stop)
-              worker.start()
-              print(_json({"worker": "ready"}), flush=True)
               try:
-                  while worker.is_alive():
-                      worker.join(timeout=0.5)
+                  worker.start()
+                  print(_json({"worker": "ready"}), flush=True)
+                  if args.file_direct and not stop_requested:
+                      with ThreadPoolExecutor(max_workers=1) as scheduler:
+                          files = scheduler.submit(run_files, archive.path.parent / "files",
+                                                   args.dbc, args.definitions, connection,
+                                                   args.session_workers, args.worker_interval, worker.stop_event,
+                                                   isolated=archive._isolated_session)
+                          try:
+                              while not stop_requested and worker.is_alive() and not files.done():
+                                  worker.join(timeout=0.25)
+                          finally:
+                              worker.stop_event.set()
+                          try:
+                              files.result()
+                          except Exception:
+                              raise ConfigurationError("direct_file_worker_failure") from None
+                  else:
+                      while not stop_requested and worker.is_alive():
+                          worker.join(timeout=0.25)
               finally:
                   worker.stop_event.set()
-                  worker.join()
+                  if worker.ident is not None:
+                      worker.join()
                   greptime.close()
                   signal.signal(signal.SIGTERM, previous_term)
                   signal.signal(signal.SIGINT, previous_int)
+              if worker.failed:
+                  raise ConfigurationError("legacy_worker_failure")
           return 0
 
 
       def _run_redecode(args):
           from scripts.ingest.can.can_decoder import Decoder
-          decoder = Decoder(args.dbc, args.definitions)
           with _role_archive(args, worker_locks) as archive:
+              if _read_file_mode(archive.path) is not None:
+                  raise ConfigurationError("re-decode_unavailable_in_file_mode")
+              decoder = Decoder(args.dbc, args.definitions)
               archive.register_epoch(decoder, explicit=True)
               while archive.decode_once(decoder):
                   pass
@@ -38566,6 +38701,11 @@ configs:
               command.add_argument("--raw-cache-mib", type=int, default=256 if command is work else 0)
           work.add_argument("--greptime-url", required=True)
           work.add_argument("--greptime-db", required=True)
+          file_mode = work.add_mutually_exclusive_group()
+          file_mode.add_argument("--file-direct", action="store_true", help="decode Pi files without SQLite")
+          file_mode.add_argument("--no-file-import", action="store_true",
+                                 help="pre-migration SQLite drain with the receiver stopped")
+          work.add_argument("--session-workers", type=int, default=4, help="parallel Pi file sessions")
           work.add_argument("--worker-interval", type=float, default=1)
           work.add_argument("--greptime-timeout", type=float, default=60)
           work.add_argument("--outbox-limit", type=int, default=20000)
@@ -39563,9 +39703,6 @@ configs:
               _private_dir(self.root, True)
               _private_dir(self.root / vehicle, True)
               _private_dir(self.root / vehicle / collector_id, True)
-              with archive.connect() as conn:
-                  conn.executescript(_FILE_SCHEMA)
-                  conn.commit()
 
           def _namespace(self, session_id, create):
               base = self.root / self.vehicle / self.collector_id / session_id
@@ -39583,7 +39720,8 @@ configs:
               _check_names(session_id, filename)
               return self.root / self.vehicle / self.collector_id / session_id / filename
 
-          def _read_exact(self, path, limit):
+          @staticmethod
+          def _read_exact(path, limit):
               """Bounded O_NOFOLLOW read; symlinks refuse as 404, never followed."""
               fd = _open_nofollow(path)
               try:
@@ -39600,11 +39738,12 @@ configs:
               finally:
                   os.close(fd)
 
-          def _read_committed(self, sidecar):
+          @staticmethod
+          def _read_committed(sidecar):
               if sidecar.is_symlink():
                   raise FileRejection(404, "not_found")
               try:
-                  raw = self._read_exact(sidecar, 32)
+                  raw = FileStore._read_exact(sidecar, 32)
               except FileRejection as exc:
                   if exc.status == 404:
                       return 0
@@ -39769,7 +39908,8 @@ configs:
                       ack.update(accepted_offset=offset, accepted_length=len(body))
                       return ack
 
-          def _write_atomic(self, directory, target, body):
+          @staticmethod
+          def _write_atomic(directory, target, body):
               """Stage + fsync + rename + dirsync; torn files are never committed."""
               if target.is_symlink():
                   raise FileRejection(404, "not_found")
@@ -39823,41 +39963,28 @@ configs:
               self._reclaim_burst = 0
               self.reclaim_scan_complete = False
               self._active = deque()
+              self._idle = {}
               self._since_scan = 16
               with archive.connect() as conn:
                   conn.executescript(_FILE_SCHEMA)
                   conn.commit()
 
           def _scan(self):
-              found = []
               if not self.root.is_dir() or self.root.is_symlink():
-                  return found
-              try:
-                  vehicles = sorted(self.root.iterdir())
-              except OSError:
-                  return found
-              for vehicle in vehicles:
-                  if vehicle.is_symlink() or not vehicle.is_dir() \
-                          or not _IDENTITY.fullmatch(vehicle.name):
-                      continue
+                  return []
+
+              def directories(parent):
                   try:
-                      collectors = sorted(vehicle.iterdir())
+                      with os.scandir(parent) as entries:
+                          return sorted(e.name for e in entries if _IDENTITY.fullmatch(e.name)
+                                        and e.is_dir(follow_symlinks=False))
                   except OSError:
-                      continue
-                  for collector in collectors:
-                      if collector.is_symlink() or not collector.is_dir() \
-                              or not _IDENTITY.fullmatch(collector.name):
-                          continue
-                      try:
-                          sessions = sorted(collector.iterdir())
-                      except OSError:
-                          continue
-                      for session in sessions:
-                          if session.is_symlink() or not session.is_dir() \
-                                  or not _IDENTITY.fullmatch(session.name):
-                              continue
-                          found.append((vehicle.name, collector.name, session.name))
-              return found
+                      return []
+
+              return [(vehicle, collector, session)
+                      for vehicle in directories(self.root)
+                      for collector in directories(self.root / vehicle)
+                      for session in directories(self.root / vehicle / collector)]
 
           def errors(self):
               with self._archive.connect() as conn:
@@ -39888,6 +40015,7 @@ configs:
                               return True
                   self._since_scan = 0
                   sessions = self._scan()
+                  self._idle = {key: self._idle[key] for key in sessions if key in self._idle}
                   if not sessions:
                       return False
                   start = sessions.index(self._last) + 1 if self._last in sessions else 0
@@ -39917,9 +40045,13 @@ configs:
                   self._reclaim_burst = 0
                   with self._connect() as conn:
                       row = conn.execute(
-                          "SELECT vehicle,collector_id,session_id FROM file_import_state "
-                          "WHERE (vehicle,collector_id,session_id)>(?,?,?) "
-                          "ORDER BY vehicle,collector_id,session_id LIMIT 1", self._reclaim_last).fetchone()
+                          "SELECT f.vehicle,f.collector_id,f.session_id FROM file_import_state f "
+                          "LEFT JOIN file_reclaim_state r USING(vehicle,collector_id,session_id) "
+                          "LEFT JOIN file_reclaim_proof p USING(vehicle,collector_id,session_id) "
+                          "WHERE (f.vehicle,f.collector_id,f.session_id)>(?,?,?) "
+                          "AND (r.reclaimed IS NULL OR f.file_offset<>r.reclaimed OR r.intent_end<>r.reclaimed "
+                          "OR p.stage<>'done' OR p.end<>r.reclaimed) "
+                          "ORDER BY f.vehicle,f.collector_id,f.session_id LIMIT 1", self._reclaim_last).fetchone()
                   if row is None:
                       self._reclaim_last = ("", "", "")
                       self.reclaim_scan_complete = True
@@ -40253,9 +40385,21 @@ configs:
               directory = self.root / vehicle / collector / session
               capture_path = directory / CAPTURE_FILE
               serial_path = directory / SERIAL_FILE
-              if capture_path.is_symlink() or serial_path.is_symlink():
-                  self._fail(vehicle, collector, session, SERIAL_FILE,
-                             "unexpected_symlink", 0)
+              key = (vehicle, collector, session)
+              stamps = []
+              for i, path in enumerate((capture_path, serial_path, directory / (SERIAL_FILE + ".committed"))):
+                  try:
+                      st = path.lstat()
+                  except FileNotFoundError:
+                      stamps.append(None)
+                  else:
+                      if i < 2 and stat.S_ISLNK(st.st_mode):
+                          self._fail(vehicle, collector, session, SERIAL_FILE, "unexpected_symlink", 0)
+                      stamps.append((st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+              stamp = tuple(stamps)
+              if stamp == self._idle.get(key):
+                  return False
+              self._idle.pop(key, None)
               try:
                   fd = _open_nofollow(capture_path)
               except FileRejection as exc:
@@ -40290,10 +40434,10 @@ configs:
                       "vehicle_firmware": capture["firmware"]}
               with self._connect() as conn:
                   return self._import_ready_session(
-                      vehicle, collector, session, directory, serial_path, meta, conn)
+                      vehicle, collector, session, directory, serial_path, meta, conn, stamp)
 
           def _import_ready_session(self, vehicle, collector, session, directory,
-                                    serial_path, meta, conn):
+                                    serial_path, meta, conn, stamp):
               cursor = self._cursor(conn, vehicle, collector, session)
               errors = {row["file"]: row for row in conn.execute(
                   "SELECT file,error,fail_offset FROM file_import_errors WHERE vehicle=? "
@@ -40343,6 +40487,12 @@ configs:
                   self._clear_error(vehicle, collector, session, SERIAL_FILE)
               if known is not None and known["error"] in _DETERMINISTIC_ERRORS \
                       and known["fail_offset"] == cursor["file_offset"]:
+                  return False
+              if cursor["file_offset"] == committed and not errors:
+                  # Only cache a clean EOF. A new ledger, capture or serial file
+                  # invalidates it, even if a replacement has the same length.
+                  if sidecar_raw or stamp[2] is None:
+                      self._idle[vehicle, collector, session] = stamp
                   return False
               # Import only complete records up to the committed offset.
               end = min(committed, cursor["file_offset"] + self._max_bytes)
@@ -40400,6 +40550,975 @@ configs:
                                  "archive_conflict", cursor["file_offset"])
                   raise
               return True
+  can_direct_py:
+    content: |
+      """Worker-only decode, Greptime ACK, checkpoint and reclaim for Pi v3 files."""
+
+      from decimal import Decimal, DecimalException
+      import ctypes
+      import os
+      from pathlib import Path
+      import re
+      import secrets
+      import stat
+      import sys
+      import time
+
+      from scripts.ingest.can.can_decoder import BUFFER_LIMIT
+      from scripts.ingest.can.can_files import (
+          CAPTURE_FILE, INT64_MAX, MAX_CAPTURE_BYTES, MAX_LINE_BYTES, MAX_RECLAIM_BYTES,
+          SERIAL_FILE, FileRejection, FileStore, _IDENTITY, _SourceInvalid, _decimal_nanos,
+          _file_lock, _firmware_ok, _fsync_dir, _open_nofollow, _parse_capture, _parse_chunk,
+          _strict_loads,
+      )
+      from scripts.ingest.can.can_receiver import (
+          DECODE_ROW_BUDGET, DEFAULT_MAX_BODY_BYTES, DownstreamError, _COMMA_ENCODED,
+          _FORM_PREFIX_BYTES, _encode_text, _hour_floor, _json, _ns_timestamp, _render_cell,
+          _sql_string,
+      )
+
+      CHECKPOINT = ".decode.json"
+      _COMMITTED = SERIAL_FILE + ".committed"
+      _MAX_CHECKPOINT = MAX_LINE_BYTES + BUFFER_LIMIT * 2 + 8192
+      _MAX_BYTES = 1024 * 1024
+      _MAX_LINES = 2048
+      _META_KEYS = ("vehicle", "collector_id", "session_id")
+      _ID_KEYS = (*_META_KEYS, "started_ns")
+      _HEX = re.compile(r"[0-9a-f]*\Z")
+      _DIRTY_PREFIX = b"sql=" + _encode_text(
+          'INSERT INTO "vehicle_signal_dirty" '
+          '("window_start","vehicle","source","decode_epoch","generation","received_at") VALUES '
+      )
+
+
+      class CheckpointError(ValueError):
+          """Only fixed reason codes are exposed to worker diagnostics."""
+
+
+      def _bounded_int(value, low=0, high=INT64_MAX):
+          return type(value) is int and low <= value <= high
+
+
+      def _identifier(value):
+          return type(value) is str and _IDENTITY.fullmatch(value) is not None
+
+
+      def _validate_decoder_state(state, meta, epoch, seq, offset_ns):
+          if (type(state) is not dict or state.keys() != {
+                  *_ID_KEYS, "version", "epoch", "next_seq", "last_offset_ns", "next_frame",
+                  "tail_hex", "discarding"}
+                  or not _bounded_int(state["version"], 1, 1)
+                  or state["epoch"] != epoch
+                  or any(type(state[k]) is not type(meta[k]) or state[k] != meta[k] for k in _ID_KEYS)
+                  or not _bounded_int(state["next_seq"], seq, seq)
+                  or not _bounded_int(state["last_offset_ns"], offset_ns, offset_ns)
+                  or not _bounded_int(state["next_frame"])
+                  or type(state["tail_hex"]) is not str
+                  or len(state["tail_hex"]) > 2 * BUFFER_LIMIT or len(state["tail_hex"]) % 2
+                  or _HEX.fullmatch(state["tail_hex"]) is None
+                  or type(state["discarding"]) is not bool
+                  or (state["discarding"] and state["tail_hex"])):
+              raise CheckpointError("invalid_checkpoint")
+
+
+      def _validate_checkpoint(state):
+          if (type(state) is not dict or state.keys() != {
+                  "version", "epoch", "meta", "dev", "ino", "offset", "next_seq", "last_t",
+                  "state", "rows", "reclaimed"}
+                  or not _bounded_int(state["version"], 1, 1) or not _identifier(state["epoch"])
+                  or not _bounded_int(state["dev"], 0, 2**64 - 1)
+                  or not _bounded_int(state["ino"], 1, 2**64 - 1)
+                  or not all(_bounded_int(state[key]) for key in ("offset", "next_seq", "rows", "reclaimed"))
+                  or not state["reclaimed"] <= state["offset"]
+                  or not state["next_seq"] <= state["offset"] <= state["next_seq"] * (MAX_LINE_BYTES + 1)
+                  or type(state["last_t"]) is not str or len(state["last_t"]) > MAX_LINE_BYTES):
+              raise CheckpointError("invalid_checkpoint")
+          meta = state["meta"]
+          if (type(meta) is not dict or meta.keys() != {*_ID_KEYS, "schema_version", "vehicle_firmware"}
+                  or not _bounded_int(meta["schema_version"], 1, 1)
+                  or not _bounded_int(meta["started_ns"], 1)
+                  or not all(_identifier(meta[key]) for key in _META_KEYS)
+                  or not _firmware_ok(meta["vehicle_firmware"])):
+              raise CheckpointError("invalid_checkpoint")
+          if state["next_seq"] == 0:
+              if state["last_t"] != "0" or state["rows"] or state["state"] is not None:
+                  raise CheckpointError("invalid_checkpoint")
+              return
+          try:
+              stamp = Decimal(state["last_t"])
+              if not stamp.is_finite() or str(stamp) != state["last_t"]:
+                  raise ValueError()
+              offset_ns = _decimal_nanos(stamp)
+              if offset_ns > INT64_MAX - meta["started_ns"]:
+                  raise ValueError()
+          except (ValueError, DecimalException):
+              raise CheckpointError("invalid_checkpoint") from None
+          _validate_decoder_state(state["state"], meta, state["epoch"], state["next_seq"], offset_ns)
+
+
+      def _read_optional(path, limit):
+          try:
+              return FileStore._read_exact(path, limit)
+          except FileRejection as exc:
+              if exc.status == 404:
+                  try:
+                      path.lstat()
+                  except FileNotFoundError:
+                      return None
+              raise
+
+
+      def read_checkpoint(directory):
+          """Read a complete validated checkpoint; only an absent path means None."""
+          try:
+              raw = _read_optional(Path(directory) / CHECKPOINT, _MAX_CHECKPOINT)
+              if raw is None:
+                  return None
+              state = _strict_loads(raw)
+          except (ValueError, DecimalException, FileRejection, OSError):
+              raise CheckpointError("invalid_checkpoint") from None
+          _validate_checkpoint(state)
+          return state
+
+
+      def write_checkpoint(directory, state):
+          """Durably publish one completed state. Caller owns the receiver session lock."""
+          directory = Path(directory)
+          _validate_checkpoint(state)
+          try:
+              FileStore._write_atomic(directory, directory / CHECKPOINT, _json(state).encode("ascii"))
+          except (FileRejection, OSError):
+              raise CheckpointError("checkpoint_write_failed") from None
+
+
+      def _check_directory(directory, key):
+          if len(key) != 3 or not all(map(_identifier, key)) or directory.parts[-3:] != tuple(key):
+              raise CheckpointError("archive_changed")
+          for path in (directory.parents[2], directory.parents[1], directory.parent, directory):
+              info = path.lstat()
+              if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                  raise CheckpointError("archive_changed")
+
+
+      def _serial_identity(info):
+          return (info.st_dev, info.st_ino)
+
+
+      def _source(directory, key, checkpoint):
+          try:
+              raw = _read_optional(directory / CAPTURE_FILE, MAX_CAPTURE_BYTES)
+          except FileRejection as exc:
+              if exc.status == 413:
+                  raise CheckpointError("invalid_capture") from None
+              raise
+          capture = _parse_capture(raw) if raw is not None else None
+          if capture is None or not capture["ready"]:
+              if checkpoint is not None:
+                  raise CheckpointError("identity_conflict")
+              return None
+          meta = dict(zip(_META_KEYS, key), schema_version=1, started_ns=capture["started_ns"],
+                      vehicle_firmware=capture["firmware"])
+          if checkpoint is not None and meta != checkpoint["meta"]:
+              raise CheckpointError("identity_conflict")
+          committed = FileStore._read_committed(directory / _COMMITTED)
+          try:
+              info = (directory / SERIAL_FILE).lstat()
+          except FileNotFoundError:
+              if checkpoint is None and committed == 0:
+                  return None
+              raise CheckpointError("archive_truncated") from None
+          if not stat.S_ISREG(info.st_mode):
+              raise CheckpointError("archive_changed")
+          if not 0 <= committed <= min(info.st_size, INT64_MAX):
+              raise CheckpointError("archive_truncated")
+          if checkpoint is not None:
+              if _serial_identity(info) != (checkpoint["dev"], checkpoint["ino"]):
+                  raise CheckpointError("archive_changed")
+              if checkpoint["offset"] > committed:
+                  raise CheckpointError("archive_truncated")
+          return meta, committed, info
+
+
+      def _punch(fd, start, end):
+          if sys.platform != "linux":
+              raise OSError("hole punching requires Linux")
+          fallocate = ctypes.CDLL(None, use_errno=True).fallocate
+          fallocate.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_longlong, ctypes.c_longlong)
+          fallocate.restype = ctypes.c_int
+          if fallocate(fd, 0x01 | 0x02, start, end - start):  # KEEP_SIZE | PUNCH_HOLE
+              raise OSError(ctypes.get_errno(), "hole punching failed")
+
+
+      def _reclaim(directory, checkpoint, committed, *, durable):
+          start = checkpoint["reclaimed"]
+          end = min(checkpoint["offset"], start + MAX_RECLAIM_BYTES)
+          if start == end:
+              return
+          try:
+              if not durable:
+                  # The last rename could be visible after a failed directory fsync.
+                  _fsync_dir(directory)
+              fd = _open_nofollow(directory / SERIAL_FILE, write=True)
+              try:
+                  info = os.fstat(fd)
+                  if (_serial_identity(info) != (checkpoint["dev"], checkpoint["ino"])
+                          or not end <= committed <= info.st_size):
+                      raise CheckpointError("archive_changed")
+                  _punch(fd, start, end)
+                  os.fsync(fd)
+              finally:
+                  os.close(fd)
+          except (FileRejection, OSError, AttributeError):
+              raise CheckpointError("reclaim_failed") from None
+          write_checkpoint(directory, dict(checkpoint, reclaimed=end))
+
+
+      def _post_cells(greptime, prefix, cells, *, dirty=False):
+          budget = getattr(greptime, "max_body_bytes", DEFAULT_MAX_BODY_BYTES)
+          failure = "dirty_notify_failure" if dirty else "greptime_partial_ack"
+
+          def send(payload, count):
+              try:
+                  affected = greptime.send_body(bytes(payload))
+              except DownstreamError as exc:
+                  code = str(exc)
+                  raise DownstreamError(failure if dirty else (
+                      code if code in ("greptime_failure", "greptime_timeout") else "greptime_failure"
+                  )) from None
+              if type(affected) is not int or affected != count:
+                  raise DownstreamError(failure)
+              return affected
+
+          payload = bytearray(prefix)
+          count = affected = 0
+          for cell in cells:
+              if len(prefix) + len(cell) > budget:
+                  raise DownstreamError(failure if dirty else "greptime_row_too_large")
+              if len(payload) + len(_COMMA_ENCODED) + len(cell) > budget and count:
+                  affected += send(payload, count)
+                  del payload[len(prefix):]
+                  count = 0
+              if count:
+                  payload.extend(_COMMA_ENCODED)
+              payload.extend(cell)
+              count += 1
+          if count:
+              affected += send(payload, count)
+          return affected
+
+
+      def _publish(greptime, rows):
+          buckets = set()
+
+          def signal_cells():
+              for row in rows:
+                  try:
+                      cell = _encode_text(_render_cell(row))
+                  except (TypeError, ValueError, OverflowError):
+                      raise CheckpointError("canonical_serialize_failure") from None
+                  buckets.add((_hour_floor(row["event_time"]), row["vehicle"], row["source"], row["decode_epoch"]))
+                  yield cell
+
+          affected = _post_cells(greptime, _FORM_PREFIX_BYTES, signal_cells())
+          received_at = _ns_timestamp(time.time_ns())
+
+          def dirty_cells():
+              for window, vehicle, source, epoch in sorted(buckets):
+                  # A retry must invalidate any rollup that saw an intervening publication.
+                  fields = (_ns_timestamp(window)[:19], vehicle, source, epoch, secrets.token_hex(32), received_at)
+                  yield _encode_text("(" + ",".join(map(_sql_string, fields)) + ")")
+
+          _post_cells(greptime, _DIRTY_PREFIX, dirty_cells(), dirty=True)
+          return affected
+
+
+      def _decode(window, checkpoint, decoder, greptime):
+          meta, seq, state = (checkpoint[name] for name in ("meta", "next_seq", "state"))
+          previous = Decimal(checkpoint["last_t"]) if seq else None
+          consumed = emitted = affected = 0
+          pending = []
+          for _ in range(_MAX_LINES):
+              end = window.find(b"\n", consumed, consumed + MAX_LINE_BYTES + 1)
+              if end < 0:
+                  if len(window) - consumed > MAX_LINE_BYTES:
+                      raise CheckpointError("line_too_long")
+                  break
+              try:
+                  chunk, previous = _parse_chunk(window[consumed:end], seq, previous, meta["started_ns"])
+              except DecimalException:
+                  raise CheckpointError("invalid_chunk") from None
+              while True:
+                  try:
+                      rows, state, _, done = decoder.decode_some(meta, chunk, state, DECODE_ROW_BUDGET - len(pending))
+                      if (type(done) is not bool or not (done or rows)
+                              or any(row["vehicle"] != meta["vehicle"] or row["collector_id"] != meta["collector_id"]
+                                     or row["decode_epoch"] != checkpoint["epoch"] for row in rows)):
+                          raise ValueError()
+                  except (KeyError, TypeError, ValueError, OverflowError):
+                      raise CheckpointError("decode_failure") from None
+                  pending.extend(rows)
+                  emitted += len(rows)
+                  if len(pending) >= DECODE_ROW_BUDGET or not done:
+                      affected += _publish(greptime, pending)
+                      pending.clear()
+                  if done:
+                      break
+              consumed, seq = end + 1, seq + 1
+              if emitted >= DECODE_ROW_BUDGET:
+                  break
+          if not consumed:
+              return None
+          if pending:
+              affected += _publish(greptime, pending)
+          return dict(checkpoint, offset=checkpoint["offset"] + consumed, next_seq=seq,
+                      last_t=str(previous), state=state, rows=checkpoint["rows"] + affected)
+
+
+      def _step(directory, key, decoder, greptime, reclaim):
+          _check_directory(directory, key)
+          with _file_lock(directory):
+              prior = read_checkpoint(directory)
+              if prior is not None and prior["epoch"] != decoder.epoch:
+                  raise CheckpointError("epoch_conflict")
+              source = _source(directory, key, prior)
+              if source is None:
+                  return False
+              meta, committed, info = source
+              dev, ino = _serial_identity(info)
+              if prior is None:
+                  if committed == 0:
+                      return False
+                  prior = dict(version=1, epoch=decoder.epoch, meta=meta, dev=dev, ino=ino,
+                               offset=0, next_seq=0, last_t="0", state=None, rows=0, reclaimed=0)
+                  # Pin identity before publishing any rows, even if the first batch fails.
+                  write_checkpoint(directory, prior)
+              elif prior["offset"] == 0 and committed:
+                  # A rename can be visible even when publishing it durably failed.
+                  _fsync_dir(directory)
+              if reclaim and prior["reclaimed"] < prior["offset"]:
+                  _reclaim(directory, prior, committed, durable=False)
+                  return True
+              if prior["offset"] == committed:
+                  return False
+              fd = _open_nofollow(directory / SERIAL_FILE)
+          try:
+              if _serial_identity(os.fstat(fd)) != (dev, ino):
+                  raise CheckpointError("archive_changed")
+              size = min(committed - prior["offset"], _MAX_BYTES)
+              window = os.pread(fd, size, prior["offset"])
+              if len(window) != size:
+                  raise CheckpointError("archive_truncated")
+          finally:
+              os.close(fd)
+          advanced = _decode(window, prior, decoder, greptime)
+          if advanced is None:
+              return False
+          _check_directory(directory, key)
+          with _file_lock(directory):
+              if read_checkpoint(directory) != prior:
+                  raise CheckpointError("checkpoint_changed")
+              _, current_committed, _ = _source(directory, key, advanced)
+              if current_committed < committed:
+                  raise CheckpointError("archive_truncated")
+              write_checkpoint(directory, advanced)
+              if reclaim:
+                  _reclaim(directory, advanced, current_committed, durable=True)
+          return True
+
+
+      def step(directory, key, decoder, greptime, *, reclaim=True):
+          """Advance a bounded ACKed prefix or reclaim range; scheduler owns session ordering."""
+          try:
+              return _step(Path(directory), key, decoder, greptime, reclaim)
+          except _SourceInvalid as exc:
+              raise CheckpointError(str(exc)) from None
+          except (FileRejection, OSError):
+              raise CheckpointError("archive_unavailable") from None
+  can_direct_migrate_py:
+    content: |
+      """One-time, read-only preflight of the old Pi-file SQLite path."""
+
+      from contextlib import nullcontext
+      from decimal import Decimal, InvalidOperation
+      import os
+      from pathlib import Path
+      import re
+      import sqlite3
+      import stat
+
+      from scripts.ingest.can.can_files import (
+          CAPTURE_FILE, INT64_MAX, MAX_CAPTURE_BYTES, MAX_LINE_BYTES, MAX_RECLAIM_BYTES,
+          SERIAL_FILE, FileRejection,
+          FileStore, _decimal_nanos, _file_lock, _fsync_dir, _IDENTITY, _open_nofollow,
+          _parse_capture, _SourceInvalid, _strict_loads,
+      )
+      from scripts.ingest.can.can_receiver import ConfigurationError, _json
+
+
+      _MARKER = ".can-file-mode.json"
+      _KEY_FIELDS = ("vehicle", "collector_id", "session_id")
+      _KEY = ",".join(_KEY_FIELDS)
+      _FILE_TABLES = frozenset({"file_import_state", "file_import_errors", "file_reclaim_state",
+                               "file_reclaim_proof"})
+
+
+      def read_file_mode(database):
+          """Return the durable epoch and isolation policy without opening SQLite."""
+          path = Path(database).parent / _MARKER
+          try:
+              if not stat.S_ISREG(path.lstat().st_mode):
+                  raise ValueError()
+              mode = _strict_loads(FileStore._read_exact(path, 1024))
+              if type(mode) is not dict or type(mode.get("version")) is not int:
+                  raise ValueError()
+              if mode["version"] == 1 and mode.keys() == {"version", "epoch"}:
+                  pass
+              elif mode["version"] == 2 and mode.keys() == {"version", "epoch", "isolated"}:
+                  if type(mode["isolated"]) is not list or not _valid_key(mode["isolated"]):
+                      raise ValueError()
+              else:
+                  raise ValueError()
+              if not _valid_epoch(mode["epoch"]):
+                  raise ValueError()
+              return mode
+          except FileNotFoundError:
+              return None
+          except (InvalidOperation, OSError, FileRejection, ValueError):
+              raise ConfigurationError("file_mode_invalid_marker") from None
+
+
+      def file_mode_epoch(database):
+          """Return the published epoch without querying the legacy database."""
+          mode = read_file_mode(database)
+          return None if mode is None else mode["epoch"]
+
+
+      def _valid_epoch(epoch):
+          return type(epoch) is str and _IDENTITY.fullmatch(epoch) is not None
+
+
+      def _valid_key(key):
+          return len(key) == len(_KEY_FIELDS) and all(map(_valid_epoch, key))
+
+
+      def parse_isolated(value):
+          """Parse one exact vehicle/collector/session key, or an empty opt-in."""
+          if type(value) is str:
+              if not value:
+                  return None
+              key = tuple(value.split("/", 3))
+              if _valid_key(key):
+                  return key
+          raise ConfigurationError("file_mode_invalid_isolate")
+
+
+      def _legacy_json(raw):
+          if type(raw) is not str:
+              raise ValueError()
+          return _strict_loads(raw.encode("utf-8"))
+
+
+      def _legacy_reclaimed(old, proof, info, offset, seq, acked):
+          if ((old is not None and old["intent_end"] != old["reclaimed"])
+                  or (proof is not None and proof["stage"] == "intent")):
+              raise ConfigurationError("file_mode_legacy_reclaim_unfinished")
+          inode = info.st_dev, info.st_ino
+          reclaimed = 0
+          if old is not None:
+              reclaimed = old["reclaimed"]
+              if ((old["dev"], old["ino"]) != inode
+                      or any(type(old[key]) is not int for key in
+                             ("dev", "ino", "reclaimed", "intent_end", "covered", "size",
+                              "covered_seq", "intent_seq"))
+                      or not 0 <= reclaimed <= old["covered"] <= min(offset, old["size"])
+                      or old["size"] > info.st_size
+                      or not 0 <= old["intent_seq"] <= old["covered_seq"] <= seq):
+                  raise ValueError()
+          if proof is not None:
+              stage = proof["stage"]
+              epochs = _legacy_json(proof["epochs"])
+              if (stage not in ("waiting", "ready", "done")
+                      or (proof["dev"], proof["ino"]) != inode
+                      or any(type(proof[key]) is not int for key in
+                             ("dev", "ino", "start", "end", "size", "next_seq", "ack_target"))
+                      or not 0 <= proof["start"] < proof["end"] <= min(offset, proof["size"])
+                      or proof["end"] - proof["start"] > MAX_RECLAIM_BYTES
+                      or proof["size"] > info.st_size or not 0 < proof["next_seq"] <= seq
+                      or proof["ack_target"] < 0
+                      or type(proof["digest"]) is not str
+                      or not re.fullmatch(r"[0-9a-f]{64}", proof["digest"])
+                      or type(epochs) is not list or not all(map(_valid_epoch, epochs))
+                      or len(epochs) != len(set(epochs))
+                      or (stage != "waiting" and not epochs)):
+                  raise ValueError()
+              if stage == "done":
+                  if (old is None or reclaimed != proof["end"]
+                          or old["intent_seq"] != proof["next_seq"] or proof["ack_target"] > acked):
+                      raise ValueError()
+              elif reclaimed != proof["start"]:
+                  raise ValueError()
+          return reclaimed
+
+
+      def _seed(conn, root, row, epochs, active, acked, *, isolate=False):
+          from scripts.ingest.can.can_direct import (
+              _check_directory, _validate_checkpoint, _validate_decoder_state, read_checkpoint,
+          )
+
+          key = tuple(row[name] for name in _KEY_FIELDS)
+          if not _valid_key(key):
+              raise ValueError()
+          seq, offset, last_t = row["next_seq"], row["file_offset"], row["last_t"]
+          if (type(seq) is not int or type(offset) is not int
+                  or not 0 < seq <= offset <= seq * (MAX_LINE_BYTES + 1)
+                  or type(last_t) is not str or not re.fullmatch(r"-?[0-9]+(?:\.[0-9]+)?", last_t)):
+              raise ValueError()
+          stamp = Decimal(last_t)
+          offset_ns = _decimal_nanos(stamp)
+          sid = row["archive_session"]
+          accepted, accepted_ns = row["accepted_seq"], row["last_offset_ns"]
+          if (sid is None or type(accepted) is not int or type(accepted_ns) is not int
+                  or accepted < seq or accepted_ns < offset_ns
+                  or (accepted == seq and accepted_ns != offset_ns)
+                  or (not isolate and accepted != seq)
+                  or conn.execute("SELECT 1 FROM decode_partial WHERE session=?", (sid,)).fetchone()
+                  or (isolate and conn.execute("SELECT 1 FROM decode_pending WHERE session=?", (sid,)).fetchone())):
+              raise ConfigurationError("file_mode_legacy_cursor_diverged")
+          if isolate and accepted == seq:
+              raise ConfigurationError("file_mode_isolation_not_applicable")
+          pruned = conn.execute("SELECT next_seq FROM raw_pruned WHERE session=?", (sid,)).fetchone()
+          if pruned is not None and (type(pruned[0]) is not int or not 0 <= pruned[0] <= accepted):
+              raise ValueError()
+
+          directory = root.joinpath(*key)
+          _check_directory(directory, key)
+          # Isolation is read-only during offline cutover; old uploads may have no lock file.
+          with (nullcontext() if isolate else _file_lock(directory)):
+              capture = _parse_capture(FileStore._read_exact(directory / CAPTURE_FILE, MAX_CAPTURE_BYTES))
+              if not capture["ready"]:
+                  raise ValueError()
+              meta = dict(zip(_KEY_FIELDS, key), schema_version=1,
+                          started_ns=capture["started_ns"], vehicle_firmware=capture["firmware"])
+              if accepted_ns > INT64_MAX - meta["started_ns"]:
+                  raise ValueError()
+              for raw in (row["meta_json"], row["accepted_meta"]):
+                  prior = _legacy_json(raw)
+                  if (type(prior) is not dict or prior != meta
+                          or type(prior["schema_version"]) is not int or type(prior["started_ns"]) is not int):
+                      raise ConfigurationError("file_mode_legacy_metadata_conflict")
+
+              states = conn.execute("SELECT epoch,next_seq,state_json,counts_json,rows "
+                                    "FROM decode_states WHERE session=?", (sid,)).fetchall()
+              if {state["epoch"] for state in states} != epochs:
+                  raise ConfigurationError("file_mode_legacy_cursor_diverged")
+              for state in states:
+                  if type(state["next_seq"]) is not int or state["next_seq"] != accepted:
+                      raise ConfigurationError("file_mode_legacy_cursor_diverged")
+                  parser, counts, rows = (_legacy_json(state["state_json"]),
+                                          _legacy_json(state["counts_json"]), state["rows"])
+                  if (type(rows) is not int or rows < 0 or type(counts) is not dict
+                          or any(type(n) is not int or n < 0 for n in counts.values())
+                          or counts.get("rows", rows) != rows):
+                      raise ValueError()
+                  # Legacy chunks is a diagnostic counter; the parser and cursor prove the prefix.
+                  _validate_decoder_state(parser, meta, state["epoch"], accepted, accepted_ns)
+                  if state["epoch"] == active:
+                      active_parser, active_rows = parser, rows
+
+              serial = directory / SERIAL_FILE
+              try:
+                  committed = FileStore._read_exact(serial.with_name(SERIAL_FILE + ".committed"), 32)
+                  fd = _open_nofollow(serial)
+              except FileRejection:
+                  raise ConfigurationError("file_mode_legacy_prefix_missing") from None
+              try:
+                  info = os.fstat(fd)
+                  if not re.fullmatch(rb"[0-9]{1,19}", committed) or not offset <= int(committed) <= info.st_size:
+                      raise ConfigurationError("file_mode_legacy_prefix_missing")
+                  where = " WHERE vehicle=? AND collector_id=? AND session_id=?"
+                  old = conn.execute("SELECT * FROM file_reclaim_state" + where, key).fetchone()
+                  proof = conn.execute("SELECT * FROM file_reclaim_proof" + where, key).fetchone()
+                  reclaimed = _legacy_reclaimed(old, proof, info, offset, seq, acked)
+                  if reclaimed < offset and os.pread(fd, 1, offset - 1) != b"\n":
+                      raise ConfigurationError("file_mode_legacy_prefix_missing")
+              finally:
+                  os.close(fd)
+
+              existing = read_checkpoint(directory)
+              if isolate:
+                  if existing is not None:
+                      raise ConfigurationError("file_mode_seed_conflict")
+                  # The SQLite decode cursor has no corresponding byte offset in the file.
+                  return None
+
+              checkpoint = {"version": 1, "epoch": active, "meta": meta, "dev": info.st_dev,
+                            "ino": info.st_ino, "offset": offset, "next_seq": seq,
+                            "last_t": str(stamp), "state": active_parser, "rows": active_rows,
+                            "reclaimed": reclaimed}
+              _validate_checkpoint(checkpoint)
+              if existing is not None and existing != checkpoint:
+                  raise ConfigurationError("file_mode_seed_conflict")
+              return directory, checkpoint
+
+
+      def _preflight(conn, root, decoder, isolated=None):
+          conn.execute("BEGIN")
+          tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")} & _FILE_TABLES
+          imports = ("file_import_state" in tables and
+                     conn.execute("SELECT 1 FROM file_import_state LIMIT 1").fetchone() is not None)
+          registered = dict(conn.execute("SELECT epoch,mapping_revision FROM epochs"))
+          selected = conn.execute("SELECT value FROM archive_meta WHERE key='active_epoch'").fetchone()
+          if (not _valid_epoch(decoder.epoch) or (registered or selected is not None or imports)
+                  and (selected is None or selected[0] != decoder.epoch
+                       or registered.get(decoder.epoch) != decoder.mapping_revision)):
+              raise ConfigurationError("file_mode_epoch_conflict")
+
+          if not imports:
+              for table in ("file_reclaim_state", "file_reclaim_proof"):
+                  if table in tables and conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
+                      raise ValueError()
+              if isolated is not None:
+                  raise ConfigurationError("file_mode_isolation_not_applicable")
+              return []
+          if tables != _FILE_TABLES:
+              raise ValueError()
+          if conn.execute("SELECT 1 FROM outbox LIMIT 1").fetchone():
+              raise ConfigurationError("file_mode_legacy_outbox_pending")
+          for table in ("file_reclaim_state", "file_reclaim_proof"):
+              if conn.execute(f"SELECT 1 FROM {table} LEFT JOIN file_import_state f USING ({_KEY}) "
+                              "WHERE f.session_id IS NULL LIMIT 1").fetchone():
+                  raise ValueError()
+          acked = conn.execute("SELECT value FROM archive_meta WHERE key='acked_rows_total'").fetchone()
+          acked = 0 if acked is None else acked[0]
+          if type(acked) is not int or acked < 0:
+              raise ValueError()
+          seeds = []
+          matched = False
+          for row in conn.execute(
+                  "SELECT f.*,s.id AS archive_session,s.next_seq AS accepted_seq,"
+                  "s.meta_json AS accepted_meta,s.last_offset_ns FROM file_import_state f "
+                  f"LEFT JOIN sessions s USING ({_KEY}) ORDER BY f.vehicle,f.collector_id,f.session_id"):
+              isolate = isolated is not None and tuple(row[name] for name in _KEY_FIELDS) == isolated
+              seed = _seed(conn, root, row, registered.keys(), decoder.epoch, acked, isolate=isolate)
+              if seed is None:
+                  matched = True
+              else:
+                  seeds.append(seed)
+          if isolated is not None and not matched:
+              raise ConfigurationError("file_mode_isolation_not_applicable")
+          return seeds
+
+
+      def prepare_file_mode(archive, decoder, isolated=None):
+          """With the worker lifetime lock held, validate every seed before publishing any."""
+          if isolated is not None and (type(isolated) is not tuple or not _valid_key(isolated)):
+              raise ConfigurationError("file_mode_invalid_isolate")
+          parent = Path(archive.path).parent
+          marker = parent / _MARKER
+          mode = read_file_mode(archive.path)
+          if mode is not None:
+              if mode["epoch"] != decoder.epoch:
+                  raise ConfigurationError("file_mode_epoch_conflict")
+              if isolated is not None and tuple(mode.get("isolated", ())) != isolated:
+                  raise ConfigurationError("file_mode_isolation_conflict")
+              try:
+                  # Finish publication if the last process died after rename but before dirsync.
+                  _fsync_dir(parent)
+              except (OSError, FileRejection):
+                  raise ConfigurationError("file_mode_publish_failed") from None
+              return mode["epoch"]
+          from scripts.ingest.can.can_direct import CheckpointError, write_checkpoint
+
+          try:
+              with archive.connect() as conn:
+                  seeds = _preflight(conn, parent / "files", decoder, isolated)
+          except ConfigurationError:
+              raise
+          except (IndexError, InvalidOperation, OSError, FileRejection, _SourceInvalid, sqlite3.Error, ValueError):
+              raise ConfigurationError("file_mode_legacy_archive_invalid") from None
+          try:
+              for directory, checkpoint in seeds:
+                  with _file_lock(directory):
+                      write_checkpoint(directory, checkpoint)
+              mode = {"version": 1, "epoch": decoder.epoch}
+              if isolated is not None:
+                  mode.update(version=2, isolated=list(isolated))
+              FileStore._write_atomic(parent, marker, _json(mode).encode("ascii"))
+          except (CheckpointError, OSError, FileRejection):
+              raise ConfigurationError("file_mode_publish_failed") from None
+          return decoder.epoch
+  can_direct_runner_py:
+    content: |
+      """Schedule bounded, independent CAN file sessions without opening SQLite."""
+
+      from collections import deque
+      from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+      import math
+      import multiprocessing
+      from multiprocessing.util import Finalize
+      import os
+      from pathlib import Path
+      import signal
+      import stat
+      import time
+
+      from scripts.ingest.can.can_direct import CheckpointError, read_checkpoint, step
+      from scripts.ingest.can.can_files import CAPTURE_FILE, INT64_MAX, SERIAL_FILE, _IDENTITY
+
+
+      _COMMITTED = SERIAL_FILE + ".committed"
+      _INPUTS = (CAPTURE_FILE, _COMMITTED, SERIAL_FILE)
+      _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+      _process = None
+
+
+      def _sessions(root, on_error, *, isolated=None):
+          """Stream the three namespace levels, skipping the isolated leaf and symlinks."""
+          isolated_parent = root.joinpath(*isolated[:2]) if isolated is not None else None
+
+          def descend(path, depth, parent_fd=None):
+              try:
+                  fd = os.open(path if parent_fd is None else path.name, _DIRECTORY, dir_fd=parent_fd)
+              except FileNotFoundError:
+                  if depth:
+                      on_error()
+                  return
+              except OSError:
+                  on_error()
+                  return
+              try:
+                  isolated_name = isolated[2] if path == isolated_parent else None
+                  with os.scandir(fd) as entries:
+                      for entry in entries:
+                          if entry.name == isolated_name or not _IDENTITY.fullmatch(entry.name):
+                              continue
+                          try:
+                              is_directory = entry.is_dir(follow_symlinks=False)
+                          except OSError:
+                              on_error()
+                              continue
+                          if is_directory:
+                              child = path / entry.name
+                              if depth == 2:
+                                  yield child
+                              else:
+                                  yield from descend(child, depth + 1, fd)
+              except OSError:
+                  on_error()
+              finally:
+                  os.close(fd)
+
+          yield from descend(root, 0)
+
+
+      def _stamp(directory):
+          stamps = []
+          for name in _INPUTS:
+              try:
+                  info = (directory / name).lstat()
+              except FileNotFoundError:
+                  stamps.append(None)
+              else:
+                  stamps.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+          return tuple(stamps)
+
+
+      def _init_process(dbc, definitions, connection):
+          # Only the parent handles shutdown. A submitted step must finish or leave a
+          # retryable durable boundary, even when the entire process group is signaled.
+          signal.signal(signal.SIGINT, signal.SIG_IGN)
+          signal.signal(signal.SIGTERM, signal.SIG_IGN)
+          global _process
+          try:
+              from scripts.ingest.can.can_decoder import Decoder
+              from scripts.ingest.can.can_receiver import DownstreamError, Greptime
+
+              decoder = Decoder(dbc, definitions)
+              greptime = Greptime(*connection)
+              Finalize(None, greptime.close, exitpriority=0)
+              _process = decoder, greptime, DownstreamError
+          except Exception:
+              # An initializer exception would be printed by the executor with a traceback.
+              _process = None
+
+
+      def _run_one(directory):
+          if _process is None:
+              return "file_worker_initialization_failure", None
+          decoder, greptime, downstream_error = _process
+          try:
+              # Never cache a post-work stamp: an upload can commit between EOF and here.
+              stamp = _stamp(directory)
+              return bool(step(directory, directory.parts[-3:], decoder, greptime)), stamp
+          except downstream_error:
+              return "file_downstream_failure", None
+          except CheckpointError:
+              return "file_checkpoint_failure", None
+          except Exception:
+              return "file_session_failure", None
+
+
+      def run_files(root, dbc, definitions, connection, workers, interval, stop_event, *, isolated=None):
+          """Keep at most one bounded step per session and drain on stop."""
+          if type(workers) is not int or workers < 1 or not math.isfinite(interval) or interval <= 0:
+              raise ValueError("invalid_file_worker_limits")
+          root = Path(root)
+          ready = deque()
+          scheduled = set()  # Queued or in flight; busy sessions return to the tail.
+          pending = {}
+          idle = {}
+          retry_after = {}
+          next_log = {}
+          next_scan = 0.0
+          fatal_codes = {"file_worker_pool_failure", "file_worker_initialization_failure"}
+          failure = None
+
+          def warn(reason):
+              now = time.monotonic()
+              if now >= next_log.get(reason, 0):
+                  print(f'{{"error":"{reason}"}}', flush=True)
+                  next_log[reason] = now + max(interval, 60)
+
+          def outcome(future):
+              try:
+                  result, stamp = future.result()
+              except Exception:
+                  return "file_worker_pool_failure", None
+              if type(result) is not bool and result not in fatal_codes:
+                  warn(result)
+              return result, stamp
+
+          with ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn"),
+                                   initializer=_init_process, initargs=(dbc, definitions, connection)) as pool:
+              while not stop_event.is_set() and failure is None:
+                  now = time.monotonic()
+                  if now >= next_scan:
+                      seen = set()
+                      for directory in _sessions(root, lambda: warn("file_scan_failure"), isolated=isolated):
+                          if stop_event.is_set():
+                              break
+                          seen.add(directory)
+                          if directory in scheduled or retry_after.get(directory, 0) > now:
+                              continue
+                          try:
+                              if directory in idle and idle[directory] == _stamp(directory):
+                                  continue
+                          except OSError:
+                              warn("file_session_failure")
+                              retry_after[directory] = time.monotonic() + interval
+                              continue
+                          idle.pop(directory, None)
+                          retry_after.pop(directory, None)
+                          ready.append(directory)
+                          scheduled.add(directory)
+                      idle = {key: stamp for key, stamp in idle.items() if key in seen}
+                      retry_after = {key: until for key, until in retry_after.items() if key in seen}
+                      next_scan = time.monotonic() + interval
+
+                  while ready and len(pending) < workers and not stop_event.is_set():
+                      directory = ready.popleft()
+                      try:
+                          pending[pool.submit(_run_one, directory)] = directory
+                      except Exception:
+                          failure = "file_worker_pool_failure"
+                          break
+                  if failure is not None or stop_event.is_set():
+                      break
+                  delay = max(0, next_scan - time.monotonic())
+                  if not pending:
+                      stop_event.wait(delay)
+                      continue
+                  done, _ = wait(pending, timeout=min(delay, 0.25), return_when=FIRST_COMPLETED)
+                  for future in done:
+                      directory = pending.pop(future)
+                      result, stamp = outcome(future)
+                      if result in fatal_codes:
+                          failure = failure or result
+                      elif result is True:
+                          ready.append(directory)
+                      else:
+                          scheduled.remove(directory)
+                          if result is False:
+                              idle[directory] = stamp
+                          else:
+                              retry_after[directory] = time.monotonic() + interval
+
+              # No more work is submitted, but every submitted step's outcome is observed.
+              for future in pending:
+                  result, _ = outcome(future)
+                  if result in fatal_codes:
+                      failure = failure or result
+          if failure is not None:
+              raise RuntimeError(failure)
+
+
+      def _published_prefix(directory, checkpoint):
+          """Read only the published contiguous extent, never the sparse payload."""
+          try:
+              fd = os.open(directory / _COMMITTED, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+          except FileNotFoundError:
+              prefix = 0
+          else:
+              try:
+                  if not stat.S_ISREG(os.fstat(fd).st_mode):
+                      raise ValueError
+                  raw = os.read(fd, 20)
+              finally:
+                  os.close(fd)
+              if not raw.isdigit() or len(raw) > 19:
+                  raise ValueError
+              prefix = int(raw)
+          acked = checkpoint["offset"] if checkpoint is not None else 0
+          if not acked <= prefix <= INT64_MAX:
+              raise ValueError
+          if prefix:
+              info = (directory / SERIAL_FILE).lstat()
+              if (not stat.S_ISREG(info.st_mode) or info.st_size < prefix or
+                      acked and (info.st_dev, info.st_ino) != (checkpoint["dev"], checkpoint["ino"])):
+                  raise ValueError
+          return prefix
+
+
+      def file_status(root, *, isolated=None):
+          """Stream checkpoint and ledger subtotals; errors make the snapshot incomplete."""
+          totals = dict.fromkeys(("sessions", "unknown_sessions", "checkpoint_errors", "ledger_errors",
+                                 "scan_errors", "decoded_chunks", "acked_rows", "acked_bytes",
+                                 "reclaimed_bytes", "committed_bytes", "decode_backlog_bytes",
+                                 "reclaim_backlog_bytes"), 0)
+          totals["isolated_sessions"] = int(isolated is not None)
+
+          def scan_error():
+              totals["scan_errors"] += 1
+
+          for directory in _sessions(Path(root), scan_error, isolated=isolated):
+              totals["sessions"] += 1
+              checkpoint_ok = True
+              try:
+                  checkpoint = read_checkpoint(directory)
+              except (CheckpointError, OSError):
+                  totals["checkpoint_errors"] += 1
+                  checkpoint_ok = False
+                  checkpoint = None
+              if checkpoint is not None:
+                  totals["decoded_chunks"] += checkpoint["next_seq"]
+                  totals["acked_rows"] += checkpoint["rows"]
+                  totals["acked_bytes"] += checkpoint["offset"]
+                  totals["reclaimed_bytes"] += checkpoint["reclaimed"]
+                  totals["reclaim_backlog_bytes"] += checkpoint["offset"] - checkpoint["reclaimed"]
+              try:
+                  prefix = _published_prefix(directory, checkpoint)
+              except (ValueError, OSError):
+                  totals["ledger_errors"] += 1
+              else:
+                  totals["committed_bytes"] += prefix
+                  if checkpoint is not None:
+                      totals["decode_backlog_bytes"] += prefix - checkpoint["offset"]
+                  elif checkpoint_ok and prefix > 0:
+                      # A nonempty session could be new or missing prior ACK evidence.
+                      totals["unknown_sessions"] += 1
+          totals["complete"] = not any(totals[name] for name in (
+              "unknown_sessions", "checkpoint_errors", "ledger_errors", "scan_errors"))
+          return totals
 volumes:
   greptime-data: null
   greptime-etc: null

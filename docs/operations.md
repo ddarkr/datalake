@@ -179,6 +179,8 @@ journalctl -u datalake-greptime-log-retention.service -n 20
 docker volume create datalake_can-receiver-raw
 ```
 
+아래 일괄 기동은 이미 준비된 프로필에만 적용합니다. `can-receiver`를 처음 켜거나 기존 SQLite 파일 편입 볼륨을 새 worker로 전환할 때는 일괄 기동·자동 동기화 전에 [CAN 기동·전환 절차](#별도-can-uploader의-서버-receiver)를 따르세요.
+
 ```bash
 docker compose --env-file .env config --quiet
 docker compose --env-file .env up -d
@@ -268,7 +270,7 @@ COMPOSE_PROFILES=redecode docker compose --env-file .env run --rm redecode
 
 ### 별도 CAN uploader의 서버 receiver
 
-`can-receiver`는 opt-in 서버 프로필입니다. 원본 수신(`can-receiver`, `serve`)과 디코딩·적재(`can-worker`, `work`)를 별도 서비스·프로세스로 실행합니다. 이 저장소가 receiver·worker·배포를 관리하며 차량 측 capture/uploader는 `tesla-obd`에서 관리합니다. 기존 `vehicle`의 SocketCAN/MF4 경로와 혼용하지 않습니다. 공개 Git에는 DBC, companion evidence JSON, 실제 원본·샘플·차량 식별자·자격 증명을 넣지 않습니다.
+`can-receiver`는 opt-in 서버 프로필입니다. 원본 수신(`can-receiver`, `serve`)과 디코딩·적재(`can-worker`, `work --file-direct`)를 별도 서비스·프로세스로 실행합니다. 이 프로필의 기본 worker는 Pi 파일을 SQLite에 편입하지 않고 Greptime에 직접 적재하며, `/v1/logs`는 같은 worker 안의 별도 레거시 SQLite 경로로 계속 지원합니다. 차량 측 capture/uploader는 `tesla-obd`에서 관리하며 기존 `vehicle`의 SocketCAN/MF4 경로와 혼용하지 않습니다. 공개 Git에는 DBC, companion evidence JSON, 실제 원본·샘플·차량 식별자·자격 증명을 넣지 않습니다.
 
 서버의 비공개 `.env`에 `COMPOSE_PROFILES=server,can-receiver`, `CAN_OTLP_USER`, `CAN_OTLP_PASSWORD`, `CAN_VEHICLE`, `CAN_COLLECTOR_ID`를 설정합니다. 기존 uploader의 인증·identity를 그대로 유지하세요. `GREPTIME_HTTP_URL` 기본값은 컨테이너 네트워크의 `http://greptimedb:4000`이며 `GREPTIME_DB/USER/PASSWORD`는 **서버에만** 둡니다. receiver는 CAN 수신 인증·identity만 사용하고 Greptime 자격 증명·DBC 없이 기동하며, worker는 Greptime 연결·DBC 정의만 사용하고 수신 포트·CAN 인증 없이 기동합니다. 차량에는 수신 주소와 CAN 인증만 전달합니다. 빈 인증·identity는 inactive profile의 구조 검사를 허용하지만 실제 receiver 기동은 거부됩니다.
 
@@ -298,16 +300,20 @@ docker start -a can-definitions-load
 docker rm can-definitions-load
 ```
 
-볼륨 루트는 UID/GID `10001:10001`, `0700`, 정의 파일은 같은 소유자의 `0600`입니다. receiver는 UID/GID `10001:10001`로 실행하며 루트 파일시스템, 정의·코드·venv 볼륨은 read-only입니다. raw SQLite `/data/raw.sqlite3`는 비공개 처리 캐시이며 기본 상한은 256 MiB입니다. 내용 정렬·재직렬화·줄바꿈 변경도 epoch를 바꿀 수 있으므로 운영 중 정의를 덮어쓰지 마세요.
+볼륨 루트는 UID/GID `10001:10001`, `0700`, 정의 파일은 같은 소유자의 `0600`입니다. 서비스는 UID/GID `10001:10001`로 실행하고 루트 파일시스템과 마운트한 정의·코드·venv는 읽기 전용입니다. `/data/raw.sqlite3`는 레거시 OTLP 처리 캐시이며 기본 상한은 256 MiB입니다. DBC와 companion JSON은 SHA-256 및 활성 decode epoch와 함께 고정합니다. 줄바꿈·재직렬화만으로도 epoch가 달라질 수 있으므로 운영 중 정의를 덮어쓰지 마세요.
+
+아래는 **새 볼륨**의 첫 기동 순서입니다. 기존 볼륨에는 [오프라인 전환 절차](#기존-can-볼륨의-직접-파일-처리-전환)를 먼저 적용합니다.
 
 ```bash
 docker compose --env-file .env --profile can-receiver config --quiet
-docker compose --env-file .env --profile can-receiver up -d can-receiver can-worker
-docker compose --env-file .env --profile can-receiver exec can-receiver \
+docker compose --env-file .env --profile can-receiver up -d can-worker
+docker compose --env-file .env --profile can-receiver exec can-worker \
   /opt/venv/bin/python -m scripts.ingest.can.can_receiver status --database /data/raw.sqlite3
+# worker 기동 및 status의 direct_file 확인 후
+docker compose --env-file .env --profile can-receiver up -d --no-deps can-receiver
 ```
 
-초기 `can-receiver-deps`는 inline 코드를 `receiver-code` 볼륨에 준비한 뒤 pinned 의존성을 설치합니다. 읽기 전용 receiver 루트에 inline config를 직접 복사하지 않습니다. PyPI 네트워크는 첫 설치와 의존성 변경 시 필요하며, 코드 변경 시 deps·receiver·worker **세 서비스의 revision label**을 함께 갱신하세요. receiver와 worker는 독립적으로 재시작할 수 있습니다. 정상 ingest 중에는 어느 한쪽을 멈추기 위해 다른 쪽을 중지할 필요가 없으며, worker 공백 동안 받은 파일은 `/data/files`에, OTLP 원본은 SQLite에 보존되어 재기동 후 처리됩니다. 두 프로세스는 GIL을 공유하지 않지만 같은 SQLite archive를 공유 writer로 사용하므로 쓰기는 SQLite 잠금으로 직렬화됩니다. receiver·worker는 같은 archive에 공유 수명 lock과 각 역할 lock을 함께 사용하며, 같은 역할 중복 실행·구 combined 실행·`re-decode`와 worker 동시 실행은 시작 전에 거부됩니다. host endpoint는 기본 `127.0.0.1:4319`의 `/v1/files` 또는 `/v1/logs`입니다. 기존 SSH 터널과 CAN Basic 인증 경계를 유지하고 공개 인터페이스로 바인딩하지 마세요. Basic 인증만으로 전송이 암호화되지는 않습니다. 기존 Alloy AI privacy ingress는 raw CAN payload용 경로가 아닙니다.
+`can-receiver-deps`는 inline 코드를 `receiver-code` 볼륨에 준비하고 pinned 의존성을 설치합니다. PyPI 네트워크는 첫 설치와 의존성 변경 시 필요합니다. 코드 변경 시 deps·receiver·worker 세 서비스의 revision label을 함께 갱신하세요. 정상 운영에서는 두 역할을 독립 재시작할 수 있습니다. worker 공백 동안 파일은 `/data/files`에, OTLP 원본은 SQLite에 남습니다. 동일 볼륨에서 같은 역할을 중복 실행하거나 worker와 `re-decode`를 동시에 시작할 수 없습니다. host endpoint는 기본 `127.0.0.1:4319`의 `/v1/files` 또는 `/v1/logs`입니다. 기존 SSH 터널과 CAN Basic 인증을 유지하고 공개 인터페이스로 바인딩하지 마세요. Basic 인증은 HTTP 전송을 암호화하지 않습니다. Alloy AI privacy ingress는 raw CAN 수신 경로가 아닙니다.
 
 **파일 잠금 방식이 바뀌는 버전 전환에서는 예외입니다.** receiver와 worker를 모두 종료한 뒤 `can-receiver-deps`로 코드를 교체하고 두 역할을 시작하세요. 전역 잠금 버전과 세션별 잠금 버전을 동시에 실행하면 수신과 원본 회수가 서로를 보호하지 못합니다.
 
@@ -327,15 +333,11 @@ Pi uploader는 `/v1/files/<session_id>/<filename>`에 원본 bytes를 직접 보
 v2에서 이관한 prefix와 과거 회수된 바이트는 SHA 검증 증거가 아니며, Pi 삭제 전 서버 전체
 원본을 재대조하지 않습니다.
 
-수신 파일과 최신 메타데이터는 기존 raw 볼륨의 `/data/files` 아래에 저장합니다.
-수신 프로세스는 JSONL·CAN을 파싱하지 않습니다. `can-worker`의 importer는 metadata가
-준비된 뒤 연속 prefix 내의 완성된 줄만 정확한 정수 ns로 읽어 기존 `Archive.accept`에
-편입하므로 이전 OTLP로 받은 같은 세션/seq는 중복 생성하지 않습니다. prefix 뒤에 수신된
-범위의 빈틈은 읽지 않으며 미편입 줄과 실패한 입력은 유지합니다.
-파일 ACK와 raw DB 편입·디코딩·Greptime ACK는 서로 다른 완료 경계입니다.
-기존 `/status`의 raw counter는 **편입된 청크**이며 파일 수신 bytes의 지표가 아닙니다.
+이 전환은 Pi의 v3 프로토콜, receiver의 내구성 ACK 조건, Pi의 완전 ACK된 비활성 원본 삭제 조건을 바꾸지 않습니다. receiver는 원본과 수신 메타데이터를 `/data/files`에 저장하며 JSONL·CAN은 해석하지 않습니다. worker는 capture 메타데이터가 준비된 뒤 연속 수신 prefix의 완성된 serial JSONL 줄만 읽습니다. 앞에 빈틈이 있거나 줄이 끝나지 않으면 뒤쪽 범위를 먼저 처리하지 않습니다. `capture.json`과 `events.jsonl`은 보존합니다.
 
-같은 파일의 겹치지 않는 범위도 병렬로 수신하며 완료 순서는 다를 수 있습니다. 수신 예약·원장과 worker 원본 회수는 같은 세션의 프로세스 간 동기화로 조정합니다. 네트워크 수신과 해시 계산 전체를 세션 잠금으로 직렬화하지 않으며 SQLite 쓰기는 여전히 하나씩 commit합니다.
+수신 ACK는 서버 원본 저장 경계입니다. 디코드, Greptime의 signal·dirty ACK, checkpoint, 디스크 블록 회수는 별도 경계입니다.
+
+같은 파일의 겹치지 않는 범위도 병렬로 수신하며 완료 순서는 다를 수 있습니다. 수신 예약·원장과 원본 회수는 같은 세션의 프로세스 간 잠금으로 조정합니다. 네트워크 수신과 해시 계산 전체를 세션 잠금으로 직렬화하지 않습니다.
 
 Pi `run`/`upload --chunk-bytes N`과 서버 `serve --max-chunk-bytes N`은 양의 정수
 바이트 수이며 기본값은 각각 4194304(4 MiB)입니다. 서버 최대값은 송신 청크 크기 이상이어야
@@ -344,11 +346,9 @@ Pi `run`/`upload --chunk-bytes N`과 서버 `serve --max-chunk-bytes N`은 양�
 처리량 보장이 아닌 조정 가능한 출발점입니다. 수집·네트워크·서버·저장 공간의 실제 여유를
 관찰하며 조정하세요.
 
-파일 편입은 기본 2048줄·1 MiB 한도 안에서 4 KiB씩 읽고 필요한 줄이 모이면 멈춥니다. 최근 진행한 세션은 최대 64개만 유지하며, 성공한 캐시 편입 16회 뒤에는 디렉터리를 다시 탐색합니다. 캐시에서 진행할 작업이 없으면 바로 탐색합니다. 새 세션은 탐색 순서에 따라 발견되므로 지속적으로 밀린 세션이 많으면 첫 편입까지 더 기다릴 수 있습니다. 재시작 시 다시 탐색하며 편입 cursor와 ACK·복구 조건은 바꾸지 않습니다.
+worker는 세션별로 한 작업만 실행해 순서와 parser 상태를 지키고 서로 다른 세션은 여러 프로세스에서 처리합니다. Compose의 `CAN_FILE_WORKERS`(기본 4)는 이 병렬도를 설정합니다. 한 세션의 처리량을 그 수만큼 높이는 옵션은 아닙니다. Pi 파일 본문·디코드 위치·downstream ACK·회수 기록에는 SQLite outbox나 cursor를 사용하지 않습니다.
 
-편입 시도의 커서·오류 조회는 SQLite 연결 하나를 공유하고, capture 오류가 실제로 있을 때만 삭제합니다. 연결은 원본 수락 전에 닫으며 요청 경계 검사와 ACK·커서 저장의 영속 트랜잭션은 유지합니다.
-
-파일 ACK v3는 v2와 호환되지 않으며 자동 fallback하지 않습니다. 전환 시 capture는 계속 두고
+별개인 **v2 → v3 프로토콜 전환**에서는 v3가 v2에 자동 fallback하지 않습니다. 전환 시 capture는 계속 두고
 기존 uploader를 중지한 다음 receiver와 worker를 함께 중지·교체하고 v3 uploader를 시작합니다.
 Pi identity 상태, `.committed`, 원본 및 archive·cursor·outbox를 보존합니다. 기존 v2 offset은
 과거 ACK 위치로 이관할 뿐 SHA 일치를 증명하지 않고, 이미 회수된 바이트도 복원하지 않습니다.
@@ -356,15 +356,17 @@ Pi identity 상태, `.committed`, 원본 및 archive·cursor·outbox를 보존�
 기존 `/v1/logs`는 이전 클라이언트·복구 재전송용 수신 계약으로 계속 지원합니다.
 
 v3의 연속되지 않은 수신 범위가 남은 상태에서 v2 receiver로 롤백하면 이전 복구가 ACK된
-데이터를 잘라낼 수 있습니다. 오프라인 롤백은 writer를 멈추고 모든 범위가 연속 prefix로
-합쳐졌거나 검증된 절차로 안전하게 변환된 것을 확인한 뒤 구 receiver·worker를 시작합니다.
-이 문서는 소스 계약이며 운영 배포·성능 측정이나 검증 완료의 증거가 아닙니다.
+데이터를 잘라낼 수 있습니다. **직접 파일 모드로 표시되지 않은 볼륨에만** 해당하는 오프라인 롤백에서도 writer를 멈추고 모든 범위가 연속 prefix로 합쳐졌거나 검증된 절차로 안전하게 변환된 것을 확인해야 합니다.
 
-worker는 파일 편입과 모든 등록 epoch의 디코딩, signal·dirty 알림의 Greptime ACK가 끝난 serial prefix를 최대 8 MiB씩 hole punching으로 회수합니다. 파일 크기와 ACK offset은 유지하며, 회수된 범위의 재전송은 `409`로 거절합니다. 미편입·미디코딩·미ACK 구간과 미완성 줄은 회수하지 않습니다. `capture.json`, `events.jsonl`과 기존 메타데이터 snapshot은 남습니다. Pi의 완전 ACK된 비활성 원본 자동 삭제와 서버 회수 정책은 변경하지 않습니다.
+#### 직접 디코드, checkpoint 및 원본 회수
 
-회수된 원본은 복구되지 않습니다. Greptime의 디코딩된 신호는 미해석 frame·제어 기록의 대체본이 아니며, 과거 v2 offset ACK는 원본 바이트 일치나 이전 회수의 정확성을 증명하지 않습니다. 기존 hole 및 진행 중 intent는 복원하지 않습니다. 처리 중이거나 오류가 난 파일은 남으므로 `/data/files` 전체 크기가 SQLite 캐시 한도로 제한되는 것은 아닙니다. Pi의 protobuf 큐 용량도 서버 JSONL 최대 크기가 아닙니다.
+직접 worker는 입력 identity를 고정하는 offset 0 checkpoint를 먼저 저장합니다. 처리 위치는 signal과 `vehicle_signal_dirty` 갱신의 전체 ACK를 받은 뒤에만 세션별 `.decode.json`에 원자적으로 기록하고, 파일과 부모 디렉터리를 동기화합니다. checkpoint에는 byte offset, 다음 순번·시각, parser 상태, epoch, serial 파일 dev/inode와 회수 위치가 포함됩니다. 이 checkpoint가 내구성 있게 저장된 뒤에만 Linux hole punching으로 완료된 serial prefix의 블록을 회수합니다. 파일 논리 크기와 v3 수신 ACK offset은 유지하며, 회수된 범위의 재전송은 `409`로 거절합니다.
 
-#### SQLite 원본 처리 캐시
+checkpoint 저장 전에 실패하면 같은 줄을 같은 Greptime PK·정수 ns timestamp·event ID로 재시도합니다. 저장 후 회수 전후에 실패하면 이미 ACK된 구간을 재해석하지 않고 checkpoint가 증명하는 범위의 회수를 마칩니다. 미처리·미ACK·부분 줄은 회수하지 않습니다. 정의·파일 identity·checkpoint가 맞지 않으면 상태를 초기화하지 않습니다. 회수한 바이트는 복원할 수 없고 Greptime 신호는 raw frame의 대체본이 아닙니다. SQLite 캐시 한도나 Pi의 protobuf 큐 한도는 서버 `/data/files` 용량을 제한하지 않으므로 별도로 디스크 여유를 감시하세요.
+
+CLI `status`와 receiver `/status`의 `direct_file`은 직접 모드 마커가 있는 경우에만 나타납니다. `decoded_chunks`, `acked_rows`, `acked_bytes`, `reclaimed_bytes`는 세션 식별자 없이 checkpoint를 합산한 값입니다. `committed_bytes`는 연속 수신량, `acked_bytes`는 downstream ACK된 serial prefix입니다. `decode_backlog_bytes`와 `reclaim_backlog_bytes`는 확인할 수 있는 범위의 바이트입니다. `isolated_sessions`는 이 합계·검사에서 제외한 격리 세션 수(0 또는 1)만 표시합니다. `complete=false`는 격리되지 않은 비어 있지 않은 세션의 checkpoint가 없거나 읽기·검사 오류가 있음을 뜻하므로 이 합계를 완전한 전체값으로 해석하지 마세요. 기존 SQLite `status` 필드, storage-metrics의 archive 지표와 `can-backup` counter에서 **직접 파일 진행량은 unknown**입니다. 레거시 counter에 남은 전환 전 값이나 0을 직접 모드의 진행·적체·복구 지표로 쓰지 마세요.
+
+#### 레거시 `/v1/logs` SQLite 원본 처리 캐시
 
 `serve`와 `work`의 `--raw-cache-mib` 및 Compose의 `CAN_RAW_CACHE_MIB` 기본값은 **256 MiB**입니다. SQLite 본체는 모든 쓰기 연결의 `max_page_count`로 제한합니다. 수신은 디코딩·outbox용 25% 공간을 남기고, 부족하면 `503 raw_cache_full`로 거절하여 클라이언트가 재시도하게 합니다. 디스크 전체 용량과 `/data/files` 크기의 상한은 아닙니다.
 
@@ -386,17 +388,17 @@ CAN OTLP 요청은 최대 10,000레코드이며, 요청 본문은 gzip 해제 �
 
 signal 행의 전체 ACK 뒤 같은 시간창의 `vehicle_signal_dirty` 갱신까지 ACK되어야 outbox에서 제거합니다. 알림 실패는 `dirty_notify_failure`로 남고 signal 재전송은 같은 event ID로 중복 제거됩니다. 집계기는 dirty 알림이 있는 완료된 CAN 시간창만 처리하며 같은 generation의 checkpoint가 있으면 코드·설정 revision이 달라져도 재계산하지 않습니다. 처리 중 generation이 바뀌거나 분석이 실패하면 checkpoint를 완료하지 않습니다. 알림 없는 과거 데이터와 뒤늦은 무알림 입력은 자동 발견하지 않으며 원본 데이터는 삭제하지 않습니다. 이 확인은 해당 scope·시간창의 처리 기록이지 물리 교정 성공 증거가 아닙니다.
 
-`status`는 영속 누적 counter와 indexed cursor를 사용하며 원본 전체를 매번 세지 않습니다. `last_receive_ns`, `last_decode_ns`, `last_full_ack_ns`는 각각 raw 수신·해석·signal 및 dirty 알림 전체 ACK 시각입니다. storage-metrics는 raw volume을 read-only로 읽어 raw/WAL/outbox/파일시스템 여유와 제한된 오류 종류를 노출합니다. 누락·읽기 실패는 unknown이고 빈 정상 큐만 0입니다. 수신·디코드 commit 전 기본 64 MiB 여유에 staged write 예산을 더해 확인하며, 부족하면 `archive_disk_reserve`로 거부하고 기존 raw/outbox를 보존합니다. 이미 ACK된 outbox를 지우는 작업은 공간을 회수할 수 있도록 이 reserve 때문에 막지 않습니다.
+레거시 `status` 필드는 영속 누적 counter와 indexed cursor를 사용하며 원본 전체를 매번 세지 않습니다. `last_receive_ns`, `last_decode_ns`, `last_full_ack_ns`는 각각 SQLite raw 수신·해석·signal 및 dirty 알림 전체 ACK 시각입니다. storage-metrics는 raw volume을 read-only로 읽어 SQLite raw/WAL/outbox, 파일시스템 여유와 제한된 오류 종류를 노출합니다. 누락·읽기 실패는 unknown이고 빈 정상 레거시 큐만 0입니다. SQLite 수신·디코드 commit 전 기본 64 MiB 여유에 staged write 예산을 더해 확인하며, 부족하면 `archive_disk_reserve`로 거부하고 기존 raw/outbox를 보존합니다. 이미 ACK된 outbox는 공간을 회수할 수 있도록 이 reserve 때문에 삭제가 막히지 않습니다.
 아카이브 파일의 크기·수정 시각은 scrape마다 한 번의 `stat` 결과에서 함께 읽습니다. SQLite 지표는 매번 새 읽기 전용 스냅샷으로 조회하며, 지표를 캐시하지 않습니다.
-기본 `status`는 트리거 유지 `decode_epoch_state` 한 테이블과 영속 counter(`raw_chunks`, `sessions_total`, `outbox_rows`)만 읽습니다(O(보존 epoch 수), 세션/raw/decode 전체 스캔 없음). `active_epoch`는 `register_epoch`가 선택한 명시적 epoch이며 최신 rowid 추정이 아닙니다. `remaining_chunks`는 영속 전체 raw에서 epoch 처리량을 뺀 파생값이므로 raw 수신은 배치당 한 번의 counter 증가만 수행합니다. 각 epoch는 현재 처리 backlog(`active_backlog_chunks`)·이전 epoch 잔여(`retained_backlog_chunks`)를 구분하며, `decoded_rows_exact`는 완료 행에 미완료 dense 청크의 이미 방출된 `partial_rows`를 더한 값입니다(처리 청크 수는 그대로). 세션별 신호 합계는 명시적 상세 조회(`status --detail`)에서만 집계합니다. exporter 라벨은 고정된 `active`/`retained`, 단계, 오류 종류만 사용하며 epoch·세션·차량 식별자를 노출하지 않습니다.
+`status`의 레거시 집계는 트리거 유지 `decode_epoch_state` 한 테이블과 영속 counter(`raw_chunks`, `sessions_total`, `outbox_rows`)만 읽습니다(O(보존 epoch 수), SQLite 세션/raw/decode 전체 스캔 없음). `active_epoch`는 `register_epoch`가 선택한 명시적 epoch이며 최신 rowid 추정이 아닙니다. `remaining_chunks`는 영속 전체 raw에서 epoch 처리량을 뺀 파생값이므로 raw 수신은 배치당 한 번의 counter 증가만 수행합니다. 각 epoch는 현재 처리 backlog(`active_backlog_chunks`)·이전 epoch 잔여(`retained_backlog_chunks`)를 구분하며, `decoded_rows_exact`는 완료 행에 미완료 dense 청크의 이미 방출된 `partial_rows`를 더한 값입니다(처리 청크 수는 그대로). 세션별 신호 합계는 명시적 상세 조회(`status --detail`)에서만 집계합니다. exporter 라벨은 고정된 `active`/`retained`, 단계, 오류 종류만 사용하며 epoch·세션·차량 식별자를 노출하지 않습니다.
 
-#### CAN archive 백업과 새 볼륨 복원
+#### 레거시 CAN SQLite 백업과 복원
 
 DB 오프라인 백업과 별개입니다. `can-backup`은 실행 중인 receiver·worker의 SQLite read transaction을 고정해 backup API로 복사하고 정의 바이트·epoch·cursor·outbox를 함께 검증합니다. live receiver·worker나 DB를 중지할 필요가 없습니다. `CAN_STORAGE_TYPE=File`은 로컬 보관만 하며, off-host 보관에는 `CAN_STORAGE_TYPE=S3`와 기존 S3 설정, live prefix와 겹치지 않는 `CAN_S3_BACKUP_PREFIX`를 지정합니다. tar·SHA256 sidecar·manifest·COMPLETE는 명시적 `ChecksumSHA256` PUT 응답과 HEAD checksum·크기로 검증합니다. 서버 checksum 부재·불일치·미지원은 로컬 archive를 보존하고 실패하며 metadata-only 성공이나 검증용 전체 GET fallback은 없습니다. 원격 자동 GC는 하지 않으며 복원 다운로드와 로컬 SHA256 검증은 유지합니다.
 
 스냅샷 SHA-256은 SQLite 사본을 tar에 넣으면서 계산해 해시만을 위한 전체 재읽기를 생략합니다. 고정 스냅샷 복사, 압축 archive의 별도 해시, 크기 제한과 복원 검증은 유지합니다.
 
-이 DB/definitions 백업 형식에는 `/data/files`의 직접 수신 파일·메타데이터 버전은 포함되지 않습니다. raw 볼륨을 일관되게 복사하더라도 이미 정리된 serial 원본은 복구할 수 없습니다. DB 백업 성공만으로 미편입 원본을 off-host에 보관했다고 판단하거나 Pi 원본을 지우는 근거로 사용하지 마세요.
+**`can-backup`은 레거시 SQLite와 정의만 백업합니다.** `/data/files`의 직접 수신 파일·수신 원장·`.decode.json` 및 볼륨 루트의 `.can-file-mode.json`은 포함하지 않습니다. DB 백업이나 `can-backup` 성공을 직접 파일 복구 또는 Pi 원본 삭제의 근거로 쓰지 마세요.
 
 ```bash
 docker compose --env-file .env --profile backup run --rm can-backup backup
@@ -405,9 +407,9 @@ BACKUP_OFFLINE_CONFIRMED=1 \
   docker compose --env-file .env --profile backup run --rm can-backup restore
 ```
 
-복원 대상은 `CAN_RESTORE_RAW_VOLUME`과 `CAN_RESTORE_DEFS_VOLUME`의 **별도 빈 볼륨**입니다. 기본 이름은 `${COMPOSE_PROJECT_NAME}_can-restore-raw`와 `${COMPOSE_PROJECT_NAME}_can-restore-defs`이며 각각 receiver의 `/data`, `/definitions`에 직접 연결할 수 있습니다. `CAN_BACKUP_FILE`로 완료 백업을 선택할 수 있습니다. CAN 복원의 offline 확인은 이 두 **대상**에 대한 확인이며 live 원본의 WAL·소유권 lock은 그대로 유지할 수 있습니다. 원본과 같은 대상, 기존 파일이 있는 대상, 사용 중인 대상에는 복원하지 않습니다. 원본의 UID/GID와 `0700` 디렉터리·`0600` 파일 모드를 그대로 복원하며 접근을 위해 권한을 넓히지 않습니다.
+복원 대상은 `CAN_RESTORE_RAW_VOLUME`과 `CAN_RESTORE_DEFS_VOLUME`의 **별도 빈 볼륨**입니다. 기본 이름은 `${COMPOSE_PROJECT_NAME}_can-restore-raw`와 `${COMPOSE_PROJECT_NAME}_can-restore-defs`입니다. 레거시 SQLite 복원 전용이며 직접 파일 볼륨을 대체할 수 없습니다. `CAN_BACKUP_FILE`로 완료 백업을 선택할 수 있습니다. CAN 복원의 offline 확인은 두 대상에 대한 확인이며 live 원본의 WAL·소유권 lock은 유지할 수 있습니다. 원본과 같은 대상, 기존 파일이 있는 대상, 사용 중인 대상에는 복원하지 않습니다. 원본의 UID/GID와 `0700` 디렉터리·`0600` 파일 모드를 유지하세요.
 
-복원본의 정의 SHA·연속 seq·epoch·cursor·outbox를 확인한 뒤 별도 receiver·worker로 검증하세요. 운영 archive를 복원본으로 교체(인계)할 때는 receiver와 worker **둘 다** 먼저 정상 종료하고, 같은 archive에 구·신 writer를 병렬 실행하지 마세요. `CAN_BACKUP_RESERVE_BYTES`와 `BACKUP_RESERVE_BYTES`는 각각 CAN·DB staging 예산에 추가할 여유 byte이며 기본 64 MiB입니다. 백업은 snapshot과 압축 작업 공간, 복원은 archive와 해제될 파일 및 대상 파일시스템별 공간을 사전 검사합니다. 공간 부족을 발견하면 기존 원본·복원 대상 데이터를 변경하지 않습니다.
+복원본의 정의 SHA·연속 seq·epoch·cursor·outbox를 확인한 뒤 운영 볼륨과 분리한 레거시 receiver·worker로 검증하세요. 운영 archive 인계 시 두 역할을 먼저 종료하고 구·신 writer를 병렬 실행하지 마세요. `CAN_BACKUP_RESERVE_BYTES`와 `BACKUP_RESERVE_BYTES`는 각각 CAN·DB staging 예산에 추가할 여유 byte이며 기본 64 MiB입니다. 백업은 snapshot과 압축 작업 공간, 복원은 archive와 해제 파일에 필요한 공간을 사전 검사합니다. 공간 부족을 발견하면 기존 원본·복원 대상 데이터를 변경하지 않습니다.
 
 복원 중 DB나 definition 파일의 복사가 실패하면 이번 작업이 만든 부분 파일을
 정리합니다. 공간·I/O 오류를 해결한 뒤 같은 명령으로 재시도할 수 있습니다.
@@ -421,28 +423,29 @@ offline 확인은 별도 조건이며, 이 잠금을 사용하지 않는 외부 
 
 `python -m tests.test_can_receiver_compose`는 별도 Docker 프로젝트와 합성 정의로 실제 receiver·worker 및 GreptimeDB를 시작합니다. OTLP 영속 ACK·재시작, 파일 수신과 실제 signal·dirty ACK, 처리 후 공간 회수·offset 유지, 재전송과 추가 적재를 검사한 뒤 소유 볼륨만 제거합니다. 운영 원본과 자격 증명을 사용하지 않습니다.
 
-#### 기존 receiver·worker 인계
+#### 직접 파일 복구용 오프라인 전체 볼륨 백업
 
-1. 기존 receiver·worker의 raw volume 이름, identity·인증, 정의 두 파일의 SHA256, 상태·epoch를 비공개로 기록하고 SQLite-consistent 백업을 확보합니다. **온라인 백업은 SQLite backup API 등 일관성 있는 방식으로 수행하세요. WAL이 열린 `.db`만 `cp`하면 안 됩니다.** 오프라인 전체 볼륨 백업도 모든 writer(receiver·worker)를 먼저 중지해야 합니다.
-2. **기존 receiver와 worker 둘 다** 정상 종료합니다. capture/uploader, DB, Grafana 등 다른 서비스를 중지하거나 재시작하지 않습니다. 파일 uploader는 원본·진행 정보를, 이전 OTLP uploader는 기존 spool을 보존한 채 서버 공백 동안 재시도합니다.
-3. `CAN_RECEIVER_RAW_VOLUME`을 기존 raw volume의 정확한 이름으로 지정합니다. 새 빈 raw volume으로 교체하거나 DB를 복사·삭제하지 않습니다. 기존 `/data/raw.sqlite3`와 WAL/SHM, `/data/files`, decode cursor·outbox·epoch를 그대로 사용하며 소유자 `10001:10001`와 private 모드를 확인합니다. 필요한 권한 조정은 writer를 멈춘 상태에서만 수행합니다.
-4. 동일한 정의 바이트를 private definitions volume에 공급합니다. 서버 이전을 이유로 새 epoch를 만들거나 `re-decode`를 실행하지 않습니다. 같은 raw·정의 볼륨으로 새 receiver와 worker를 시작합니다. **같은 raw archive에 구·신 receiver·worker를 병렬 실행하지 마세요.**
-5. `status`에서 기존 epoch·cursor가 이어지는지 확인하고, uploader endpoint·인증과 실제 ACK를 확인합니다. worker가 시작되면 처리 완료 serial prefix는 위 정책에 따라 회수됩니다. rollback으로 이미 회수된 원본이 복구되지는 않습니다.
+receiver, worker, 그 밖의 raw 볼륨 writer를 모두 정상 종료한 상태에서 raw 볼륨 전체를 파일시스템 수준으로 백업하세요. SQLite와 journal, capture·serial·events, 수신 원장과 메타데이터 버전, `.decode.json`, `.can-file-mode.json`을 같은 시점에 확보합니다. sparse extent와 소유권·private 모드를 보존하고 정확히 같은 정의 바이트·SHA-256·epoch를 별도로 보관하세요. Greptime도 [오프라인 DB 백업](#백업) 절차로 같은 복구 지점에서 확보하세요. checkpoint는 DB가 해당 prefix를 ACK했다는 기록이므로 더 오래된 Greptime 복원본과 조합하면 이미 회수되어 재전송할 수 없는 행을 잃을 수 있습니다.
 
-의도적으로 정의를 변경하는 재해석은 worker를 먼저 중지하고 새 정의를 검토한 뒤 아래처럼 같은 venv·볼륨의 단독 컨테이너에서 실행합니다. `re-decode`는 worker 역할 lock을 사용하므로 `can-worker` 실행 중에는 동시에 시작하지 마세요. 이 작업은 새 decode epoch를 명시적으로 등록하므로 단순 배포 인계와 구분합니다. 정의 파일 교체는 worker를 중지한 상태에서만 수행합니다. receiver는 계속 수신할 수 있으며 worker 시작 전에 받은 원본도 이후 처리됩니다.
+재기동 전 원본이 아닌 격리 환경에서 백업 무결성, 수신 원장·checkpoint, 정의 pin과 Greptime 복구 지점을 확인합니다. checkpoint에는 `st_dev`/`st_ino`가 들어 있으므로 일반 파일 복사나 새 볼륨에 tar를 푼 결과는 직접 복원본으로 사용할 수 없습니다. 파일 identity가 유지됨을 실제로 검증한 복원만 사용하세요. 불일치 시 원본을 보존하고 기동을 중지합니다. identity를 수동으로 바꾸거나 checkpoint·마커를 제거하지 마세요. 백업 이후 Pi가 ACK받고 삭제한 원본이나 이미 hole punching된 원본은 이 복구로 다시 생기지 않습니다.
 
-```bash
-docker compose --env-file .env --profile can-receiver stop can-worker
-docker compose --env-file .env --profile can-receiver run --rm --no-deps can-worker \
-  /opt/venv/bin/python -m scripts.ingest.can.can_receiver re-decode \
-  --database /data/raw.sqlite3 --dbc /definitions/observed.dbc \
-  --definitions /definitions/observed.json
-docker compose --env-file .env --profile can-receiver up -d can-worker
-```
+#### 기존 CAN 볼륨의 직접 파일 처리 전환
+
+1. 운영 배포 전 격리된 Linux raw 볼륨에서 해당 파일시스템의 hole punching, 실제 Greptime signal·dirty ACK, checkpoint 재시작, 백업 복구를 검증하세요. 승인된 유지보수 창에서만 작업하고 자동 GitOps 동기화가 중간에 서비스를 올리지 않게 하세요. 기존 raw·definitions 볼륨 이름, private 권한, 인증·identity, 정의 두 파일의 정확한 SHA-256, 활성 epoch를 기록하고 기존 상태의 복구용 백업을 확보합니다.
+2. 마커를 쓰기 전, import cursor와 SQLite session의 수신 cursor가 다르거나 완료되지 않은 hole-punch intent가 있으면 **기존 파일 편입·회수가 포함된 레거시 worker**로 먼저 해결합니다. 기존 OTLP에서 먼저 수락한 부분은 동일한 원본을 `/v1/files`로 수신해 importer가 따라잡도록 합니다. 바이트·metadata가 충돌하면 승인된 백업이나 송신 원본을 확인하고, 이미 ACK된 파일이나 SQLite cursor를 덮어쓰지 마세요.
+3. 서버의 receiver와 레거시 worker를 정상 종료합니다. capture는 계속해도 되며 수신 공백 중 Pi 원본·진행 상태와 OTLP spool을 보존합니다. 추가 파일 편입 없이 이미 수락한 SQLite decode/outbox를 비워야 한다면, **마커가 없는 상태에서만** 새 Compose worker 명령의 `--file-direct`와 `--session-workers`를 빼고 `work --no-file-import`로 단독 실행합니다. 같은 raw·정의 볼륨 및 Greptime 설정을 쓰고 signal·dirty ACK가 끝난 뒤 이 worker도 정상 종료합니다. 이 모드는 파일 cursor를 따라잡거나 미완료 punch를 끝내는 데 쓰지 않습니다.
+4. 오프라인 전체 raw 볼륨과 같은 지점의 Greptime 백업을 확보합니다. 기존 볼륨과 SQLite·파일 원본을 그대로 사용하고 코드·정의를 고정합니다. receiver가 정지한 상태에서 Compose `can-worker`만 먼저 시작합니다. `work --file-direct`의 startup preflight는 파일 편입 이력이 있으면 편입·수락·디코드 cursor(과거 등록 epoch 포함)의 일치, partial 부재, 전체 SQLite outbox drain, capture·수신 원장·파일 identity·회수 기록을 확인합니다. 기존 활성 epoch가 있으면 정확히 같은 정의와 epoch가 필요합니다. import 이력이 없는 파일의 미처리 수신 prefix는 직접 worker가 이어서 처리합니다. preflight가 성공해야 checkpoint와 `/data/.can-file-mode.json`으로 직접 모드를 확정하고 직접 작업을 시작합니다.
+5. preflight가 실패하면 receiver를 닫아 둔 채 worker를 멈추고 원인을 해결합니다. 마커 전의 cursor·punch 문제는 레거시 경로에서 해결하고 epoch·정의·identity 불일치는 정확한 원본과 상태를 복구합니다. checkpoint·마커 저장 중 I/O 오류가 나면 레거시 처리를 다시 시작하지 말고 저장장치를 점검한 뒤 그대로 preflight를 재시도합니다. 마커와 `status.direct_file`, worker 기동을 확인하고 receiver를 시작한 뒤 기존 uploader의 v3 ACK, 별도의 Greptime 적재·checkpoint 전진·블록 회수를 각각 확인합니다.
+
+파일 편입 cursor보다 SQLite 수락 cursor가 앞선 것으로 확인된 과거 세션 하나만, 별도 승인 후 private `.env`의 `CAN_FILE_ISOLATE=vehicle/collector/session`으로 지정할 수 있습니다. 기본값은 빈 값이며, 세 항목이 모두 정확히 일치하는 단일 세션만 해당합니다. 그 세션의 기존 수락분을 등록된 epoch에서 끝까지 디코드하고 signal·dirty ACK를 마쳐 전체 outbox가 비어 있어야 하며, 미완료 디코드·회수 기록이 없어야 합니다. 나머지 파일의 preflight 조건은 그대로 적용됩니다. 실제 식별자는 저장소나 로그에 남기지 마세요.
+
+승인된 격리는 직접 모드 마커에 기록됩니다. 이후 환경변수를 지워도 격리가 해제되지 않으며, 다른 값으로 바꿔 다시 시작할 수 없습니다. 격리 세션에는 새 checkpoint를 만들거나 직접 디코드·회수하지 않고, 기존 파일·SQLite·Greptime 기록을 보존합니다. 격리 세션의 `/v1/files` 및 `/v1/logs` 업로드는 거절하며 다른 세션은 계속 처리합니다. 불일치를 없애려고 원본을 삭제하거나 원장·cursor·마커를 고치지 마세요.
+
+**마커가 있으면 구 worker, standalone `work`/`work --no-file-import`, `re-decode`를 실행하지 마세요.** 기존 SQLite와 raw 볼륨을 지우거나 마커를 제거해 이전 모드로 되돌리지 않습니다. 복구한 이력은 새 epoch로 재해석하지 않으며 동일 정의와 활성 epoch에서 checkpoint 이후를 이어갑니다. `/v1/logs`는 독립적인 레거시 세션을 위한 호환 경로입니다. 직접 파일 세션을 OTLP로 바꿔 보내면 동일한 진행 상태를 공유하지 않습니다. 이 변경으로 운영 배포·기동·Pi 변경은 수행하지 않았습니다.
 
 완전한 OTLP ACK는 **서버 raw SQLite의 durable 수락**이지 Greptime commit이 아닙니다. downstream 장애 시 raw와 outbox가 남으며, ACK는 차량 원본 삭제 허가가 아닙니다. SQLite는 위 처리 캐시 정책에 따라 완료 원본만 정리합니다. epoch·정수 nanosecond·quality를 유지하며 `reported_unverified` 등을 집계 편의를 위해 `valid`로 바꾸지 않습니다.
 
-다음 해석 대상은 세션별 cursor와 기존 `(session, seq)` 인덱스로 찾고, 후보 중 원본 도착 순서가 가장 빠른 chunk를 처리합니다. 보존한 원본 전체를 chunk마다 재검색하지 않습니다. 이 조회 최적화는 decode epoch·cursor 형식·영속 커밋을 바꾸지 않으므로 재해석이나 archive 마이그레이션이 필요하지 않습니다.
+레거시 SQLite 디코더는 세션별 cursor와 기존 `(session, seq)` 인덱스로 후보를 찾아 원본 도착 순서로 처리합니다. 직접 파일 디코더의 진행은 이 cursor나 조회 최적화와 별개입니다.
 
 Grafana의 기존 **수집 진단 · CAN / VSS** 대시보드는 `vehicle_signal`의 `source='can'`을 조회하므로 custom `Vehicle.CAN.*` 경로 확인에 별도 대시보드가 필요하지 않습니다. FIFO backlog는 과거 `event_time`으로 들어오므로 실제 수집 세션의 시간 범위로 조회하세요. 최근 24시간이 비어 있다는 사실만으로 ingest 실패를 단정하지 않습니다. 이 정의와 custom 경로는 공식 VSS/Fleet 의미나 물리 교정 검증을 보장하지 않습니다. 기존 trip/charge/battery 분석의 표준 경로·quality 조건을 통과한다고 가정하지 마세요.
 
@@ -646,7 +649,7 @@ docker compose --env-file .env up -d
 
 `BACKUP_OFFLINE_CONFIRMED=1`은 실제 정지를 대신하지 않습니다. 스크립트는 DB가 응답하면 작업을 거부합니다.
 
-- 백업 범위는 `greptime-data`, `greptime-etc`와 S3 모드의 SST 객체입니다. **Grafana 사용자 설정, Alloy 큐, 차량 spool/outbox, `.env`는 이 백업에 포함되지 않습니다.** 별도 보관 정책이 필요합니다.
+- 백업 범위는 `greptime-data`, `greptime-etc`와 S3 모드의 SST 객체입니다. **Grafana 사용자 설정, Alloy 큐, 차량 spool/outbox, `.env`, Pi CAN receiver raw 볼륨은 포함되지 않습니다.** 직접 파일은 [오프라인 전체 볼륨 백업](#직접-파일-복구용-오프라인-전체-볼륨-백업)이 따로 필요합니다.
 - S3 모드는 SST를 `<S3_BACKUP_PREFIX>/_sst/` 공유 pool에 증분 저장합니다. 첫 실행에는 기존 SST를 모두 서버 측 COPY하고, 이후에는 bucket·live root/key·크기·원본 ETag가 같은 SST를 재사용해 신규 identity만 복사합니다. 각 세대의 manifest/COMPLETE는 전체 복원 목록을 담으므로 이전 세대 archive를 순차 적용하지 않습니다. 기존 full SST 백업도 복원할 수 있습니다. WAL·설정 tar와 DB offline 조건은 그대로입니다.
 - S3 SST는 소스 identity로 주소화한 공유 pool에 HEAD → 조건부 서버 측 COPY → HEAD 검증으로 보관합니다. 비교 가능한 서버 checksum은 대조하지만 primary SST의 checksum 부재는 조건부 identity COPY를 허용하며 내용 digest 증명은 아닙니다. 새 per-SST `.json` 없이 검증된 COMPLETE inventory를 guard당 한 번 읽어 재사용하고, 정규 pool 키로 orphan·GC 재시도를 발견합니다. 원본/복사본 전체 GET은 하지 않습니다. archive·sidecar·manifest·완료 표식 PUT은 응답과 HEAD의 명시적 `ChecksumSHA256` 일치를 요구하며 미지원은 로컬을 보존하고 실패합니다(GET fallback 없음). live prefix와 `S3_BACKUP_PREFIX`는 겹치면 안 됩니다.
 - backup/retention은 `_locks/` claim으로 직렬화하고 복원은 세대 `refs/`로 참조를 보호합니다. 승인된 retention만 남은 세대가 참조하지 않는 pool 객체를 정리합니다. 강제 종료 시 남은 claim/ref는 자동 만료시키지 않으며, 소유 작업의 종료를 확인하기 전에는 제거하지 마세요. 공급자의 강한 LIST/GET 일관성이 전제입니다.
@@ -703,7 +706,7 @@ prefix로 사용하지 마세요. 이 보호는 강한 PUT/LIST 일관성과 모
 
 진단 로그를 공유할 때도 토큰·비밀번호·인증 헤더·개인 데이터가 포함되지 않았는지 확인하세요.
 
-## CAN decoded-outbox backpressure (issue #11)
+## 레거시 CAN decoded-outbox backpressure (issue #11)
 
 - decoded outbox 행 수와 canonical UTF-8 바이트에 high/low watermark를 둡니다. 기본값은 행 20000/15000, 바이트 32/24 MiB이며 `CAN_OUTBOX_HIGH_ROWS/LOW_ROWS/HIGH_BYTES/LOW_BYTES`(`work` 플래그 `--outbox-high-rows` 등)로 조정합니다. high에서 **decode만 pause**하고 raw 수신은 기존 reserve/인증/원자적 commit 정책 그대로 계속 받습니다.
 - 경계 진동 방지: pause 중에는 행·바이트가 모두 low 이하로 내려가야 재개합니다. 이미 staged된 batch는 최대 한 `DECODE_ROW_BUDGET` batch만큼 high를 초과할 수 있습니다(문서화된 최대 overshoot). ACK 삭제·checkpoint 여유는 disk reserve가 그대로 담당하며, 이 기능은 raw 전체 저장량을 무한히 안전하게 만들지 않습니다.

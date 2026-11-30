@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import base64
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import datetime
 import fcntl
@@ -474,12 +475,13 @@ def _sql_string(value):
     return "'" + value.replace("'", "''") + "'"
 
 
-def _dirty_inserts(rows, received_at):
-    """One INSERT row per affected hour bucket: original event_time floor, stable generation, single notify time.
+def _dirty_inserts(rows, received_at, *, nonce=b""):
+    """One INSERT row per affected hour bucket with a single notification time.
 
     Generation is sha256 over the sorted ACKed canonical row_json bytes in the
     bucket (exact identities AND content): a same-PK value/quality/unit
     correction changes the hash, while an identical replay reproduces it.
+    A nonce makes a new publication distinct from a prior ACK-lost attempt.
     """
     buckets = {}
     for canonical, row in rows:
@@ -487,7 +489,7 @@ def _dirty_inserts(rows, received_at):
         buckets.setdefault(key, []).append(canonical)
     statements = []
     for (window_ns, vehicle, source, epoch), canonicals in sorted(buckets.items()):
-        digest = hashlib.sha256()
+        digest = hashlib.sha256(nonce)
         for canonical in sorted(canonicals):
             digest.update(canonical.encode())
             digest.update(b"\0")
@@ -538,6 +540,8 @@ class Archive:
         self.decode_ready = threading.Event()
         self.upload_ready = threading.Event()
         self._stages = StageStats(enabled=False)
+        self._fresh_dirty_generation = False
+        self._isolated_session = None
 
     def set_stage_instrumentation(self, enabled):
         """Optional bounded in-process stage timing; off by default, no labels."""
@@ -592,6 +596,8 @@ class Archive:
             return 0
         removed = 0
         with self.connect() as conn:
+            if conn.execute("SELECT 1 FROM outbox LIMIT 1").fetchone() is not None:
+                return 0
             conn.execute("BEGIN IMMEDIATE")
             if conn.execute("SELECT 1 FROM outbox LIMIT 1").fetchone() is not None:
                 return 0
@@ -601,6 +607,8 @@ class Archive:
             retained_bytes = conn.execute(
                 "SELECT value FROM archive_meta WHERE key='raw_bytes'").fetchone()[0]
             retry_bytes = self.max_database_bytes // 4
+            isolated = self._isolated_session or ()
+            exclude = "WHERE (s.vehicle,s.collector_id,s.session_id)<>(?,?,?) " if isolated else ""
             # Keep the usual 10k/session tail first; its aggregate payload must
             # also fit the cache, including tails from many short sessions.
             for tail in (10000, 0):
@@ -610,29 +618,31 @@ class Archive:
                     "SELECT s.id,MIN(MIN(d.next_seq),s.next_seq-?) AS stop "
                     "FROM sessions s JOIN decode_states d ON d.session=s.id "
                     "LEFT JOIN raw_pruned p ON p.session=s.id "
-                    "GROUP BY s.id HAVING COUNT(*)=? AND stop>COALESCE(MAX(p.next_seq),0)", (tail, epochs)).fetchall()
+                    f"{exclude}GROUP BY s.id HAVING COUNT(*)=? AND stop>COALESCE(MAX(p.next_seq),0)",
+                    (tail, *isolated, epochs)).fetchall()
                 for session, stop in candidates:
                     if tail == 0 and retained_bytes <= retry_bytes:
                         break
                     rows = conn.execute(
-                        "SELECT id,seq,length(data) FROM raw_chunks WHERE session=? AND seq<? "
+                        "SELECT seq,length(data) FROM raw_chunks WHERE session=? AND seq<? "
                         "ORDER BY seq LIMIT ?", (session, stop, limit - removed)).fetchall()
                     if tail == 0:
                         needed = retained_bytes - retry_bytes
                         prefix = []
                         for row in rows:
                             prefix.append(row)
-                            needed -= row[2]
+                            needed -= row[1]
                             if needed <= 0:
                                 break
                         rows = prefix
                     if not rows:
                         continue
-                    conn.executemany("DELETE FROM raw_chunks WHERE id=?", [(r[0],) for r in rows])
+                    conn.execute("DELETE FROM raw_chunks WHERE session=? AND seq BETWEEN ? AND ?",
+                                 (session, rows[0][0], rows[-1][0]))
                     conn.execute(
                         "INSERT INTO raw_pruned VALUES(?,?) ON CONFLICT(session) DO UPDATE SET "
-                        "next_seq=MAX(next_seq,excluded.next_seq)", (session, rows[-1][1] + 1))
-                    freed = sum(r[2] for r in rows)
+                        "next_seq=MAX(next_seq,excluded.next_seq)", (session, rows[-1][0] + 1))
+                    freed = sum(r[1] for r in rows)
                     _meta_bump(conn, "pruned_chunks", len(rows))
                     _meta_bump(conn, "raw_bytes", -freed)
                     retained_bytes -= freed
@@ -934,11 +944,38 @@ class Archive:
                 self._decode_prefetch_limit = max(1, len(staged))
             return 0
         json_start = time.monotonic() if timing else 0.0
-        for _, _, work in staged:
-            work["canonicals"] = [_json(row) for row in work["rows"]]
+        order, outbox, states = {}, [], []
+        for raw, _, work in staged:
+            order.setdefault(raw["session"], []).append((raw, work))
+            outbox.extend((row["event_id"], decoder.epoch, _json(row)) for row in work["rows"])
+        partial, completed = None, []
+        for session, entries in order.items():
+            first_work = entries[0][1]
+            base = (first_work["anchor"]["rows"] if first_work["anchor"] else 0) + first_work["emitted"]
+            last_raw, last_work = entries[-1]
+            if not last_work["done"]:
+                merged = dict(last_work["carried"])
+                for key, value in last_work["counts"].items():
+                    merged[key] = value if key == "tail_bytes" else merged.get(key, 0) + value
+                partial = (session, decoder.epoch, last_raw["seq"], _json(last_work["state"]),
+                           _json(merged), last_work["emitted"] + len(last_work["rows"]))
+                entries = entries[:-1]
+            else:
+                completed.append((session, decoder.epoch))
+            if entries:
+                raw, work = entries[-1]
+                count = sum(len(work["rows"]) for _, work in entries)
+                states.append((session, decoder.epoch, raw["seq"] + 1, _json(work["state"]),
+                               _json(work["totals"]), base + count))
+        # Stay below SQLite's historical 999-bind limit and prepare outside the writer lock.
+        inserts = []
+        for i in range(0, len(outbox), 256):
+            batch = outbox[i:i + 256]
+            inserts.append(("INSERT INTO outbox(event_id,epoch,row_json) VALUES " +
+                            ",".join(["(?,?,?)"] * len(batch)), tuple(v for row in batch for v in row)))
         if timing:
             self.observe_stage("json_prepare", time.monotonic() - json_start)
-        staged_bytes = sum(len(c.encode()) for _, _, work in staged for c in work["canonicals"])
+        staged_bytes = sum(len(canonical.encode()) for _, _, canonical in outbox)
         self.reserve(staged_bytes + len(staged) * 512 + staged_bytes // 4)
         commit_start = time.monotonic() if timing else 0.0
         with self.connect() as conn:
@@ -946,9 +983,6 @@ class Archive:
             # Validate each touched session ONCE before any writes, against
             # the state read in the prefetch pass (not an empty default):
             # staged same-session writes are ours, not an external race.
-            order = {}
-            for raw, chunk, work in staged:
-                order.setdefault(raw["session"], []).append((raw, work))
             for session, entries in order.items():
                 first_raw, first_work = entries[0]
                 before = anchors[session]
@@ -972,45 +1006,26 @@ class Archive:
                     elif current is not None and current["seq"] != first_raw["seq"]:
                         conn.execute("DELETE FROM decode_partial WHERE session=? AND epoch=?",
                                      (session, decoder.epoch))
-            # Outbox stays in staged (global raw arrival) order; per-chunk
-            # cursor writes collapse to the last done entry plus one trailing
-            # partial entry per session. Only the batch-final entry can be
-            # partial (it ends staging), so the last entry's own carried
-            # counts are exactly the resume prefix, never an earlier chunk's.
-            conn.executemany(
-                "INSERT INTO outbox(event_id,epoch,row_json) VALUES(?,?,?)",
-                [(row["event_id"], decoder.epoch, canonical) for _, _, work in staged
-                 for row, canonical in zip(work["rows"], work["canonicals"])],
-            )
-            total_rows = 0
-            for session, entries in order.items():
-                first_work = entries[0][1]
-                base = (first_work["anchor"]["rows"] if first_work["anchor"] else 0) + first_work["emitted"]
-                done_entries = [(raw, work) for raw, work in entries if work["done"]]
-                if done_entries:
-                    last_raw, last_work = done_entries[-1]
-                    done_count = sum(len(work["rows"]) for _, work in done_entries)
-                    conn.execute(
-                        "INSERT INTO decode_states VALUES(?,?,?,?,?,?) ON CONFLICT(session,epoch) DO UPDATE SET "
-                        "next_seq=excluded.next_seq,state_json=excluded.state_json,counts_json=excluded.counts_json,rows=excluded.rows",
-                        (session, decoder.epoch, last_raw["seq"] + 1, _json(last_work["state"]), _json(last_work["totals"]), base + done_count),
-                    )
-                last_raw, last_work = entries[-1]
-                if not last_work["done"]:
-                    merged = dict(last_work["carried"])
-                    for key, value in last_work["counts"].items():
-                        merged[key] = value if key == "tail_bytes" else merged.get(key, 0) + value
-                    conn.execute(
-                        "INSERT INTO decode_partial VALUES(?,?,?,?,?,?) ON CONFLICT(session,epoch) DO UPDATE SET "
-                        "seq=excluded.seq,state_json=excluded.state_json,counts_json=excluded.counts_json,rows_emitted=excluded.rows_emitted",
-                        (session, decoder.epoch, last_raw["seq"], _json(last_work["state"]), _json(merged), last_work["emitted"] + len(last_work["rows"])),
-                    )
-                else:
-                    conn.execute("DELETE FROM decode_partial WHERE session=? AND epoch=?",
-                                 (session, decoder.epoch))
-                total_rows += sum(len(work["rows"]) for _, work in entries)
-            _outbox_bump(conn, total_rows, staged_bytes)
-            _meta_bump(conn, "decoded_rows_total", total_rows)
+            # Insert in the staged global arrival order. Cursor and partial
+            # writes still share the transaction with every result row.
+            for sql, params in inserts:
+                conn.execute(sql, params)
+            if states:
+                conn.executemany(
+                    "INSERT INTO decode_states VALUES(?,?,?,?,?,?) ON CONFLICT(session,epoch) DO UPDATE SET "
+                    "next_seq=excluded.next_seq,state_json=excluded.state_json,counts_json=excluded.counts_json,rows=excluded.rows",
+                    states,
+                )
+            if partial is not None:
+                conn.execute(
+                    "INSERT INTO decode_partial VALUES(?,?,?,?,?,?) ON CONFLICT(session,epoch) DO UPDATE SET "
+                    "seq=excluded.seq,state_json=excluded.state_json,counts_json=excluded.counts_json,rows_emitted=excluded.rows_emitted",
+                    partial,
+                )
+            if completed:
+                conn.executemany("DELETE FROM decode_partial WHERE session=? AND epoch=?", completed)
+            _outbox_bump(conn, len(outbox), staged_bytes)
+            _meta_bump(conn, "decoded_rows_total", len(outbox))
             for session in order:
                 _reconcile_pending_session(conn, decoder.epoch, session)
             _meta_set(conn, "last_decode_ns", time.time_ns())
@@ -1093,7 +1108,10 @@ class Archive:
         if timing:
             self.observe_stage("signal_ack", time.monotonic() - signal_start)
         received_at = _ns_timestamp(time.time_ns())
-        statements = _dirty_inserts(rows, received_at)
+        # Direct file and OTLP writers share dirty keys even across sessions.
+        # A retry must not restore a generation that was already applied.
+        nonce = os.urandom(16) if self._fresh_dirty_generation else b""
+        statements = _dirty_inserts(rows, received_at, nonce=nonce)
         dirty = encode_body('INSERT INTO "vehicle_signal_dirty" '
                             '("window_start","vehicle","source","decode_epoch","generation","received_at") VALUES '
                             + ",".join(statements))
@@ -1108,10 +1126,15 @@ class Archive:
             self.observe_stage("dirty_ack", time.monotonic() - dirty_start)
         now = time.time_ns()
         freed_bytes = sum(len(canonical.encode()) for _, canonical, _ in chosen)
+        deletes = []
+        for i in range(0, len(chosen), 512):
+            ids = tuple(ident for ident, _, _ in chosen[i:i + 512])
+            deletes.append(("DELETE FROM outbox WHERE id IN (" + ",".join(["?"] * len(ids)) + ")", ids))
         flush_start = time.monotonic() if timing else 0.0
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            conn.executemany("DELETE FROM outbox WHERE id=?", [(ident,) for ident, _, _ in chosen])
+            for sql, ids in deletes:
+                conn.execute(sql, ids)
             _outbox_bump(conn, -len(chosen), -freed_bytes)
             _meta_bump(conn, "acked_rows_total", len(chosen))
             _meta_set(conn, "last_full_ack_ns", now)
@@ -1217,8 +1240,32 @@ def classify_error(exc):
     return "decode_failure"
 
 
+def _read_file_mode(path):
+    from scripts.ingest.can.can_direct_migrate import read_file_mode
+    from scripts.ingest.can.can_receiver import ConfigurationError as MigrationError
+
+    try:
+        mode = read_file_mode(path)
+    except MigrationError as exc:
+        # Running with python -m gives this module a separate __main__ identity.
+        raise ConfigurationError(str(exc)) from None
+    if mode is not None:
+        return mode["epoch"], tuple(mode["isolated"]) if "isolated" in mode else None
+    return None
+
+
+def _configured_isolated():
+    from scripts.ingest.can.can_direct_migrate import parse_isolated
+    from scripts.ingest.can.can_receiver import ConfigurationError as MigrationError
+
+    try:
+        return parse_isolated(os.environ.get("CAN_FILE_ISOLATE", ""))
+    except MigrationError as exc:
+        raise ConfigurationError(str(exc)) from None
+
+
 def archive_status(path, detail=False):
-    """Default status serves durable counters only: no decode/session/raw scans.
+    """Legacy default status serves durable counters only: no decode/session/raw scans.
 
     Per-epoch rows carry the explicit selected active_epoch (register_epoch
     writes archive_meta.active_epoch; never the latest-rowid heuristic).
@@ -1230,6 +1277,7 @@ def archive_status(path, detail=False):
     detail=True adds one per-epoch counts_json pass. Complexity: O(E) default
     (E = retained epoch count), O(E + S*E) detailed; session/raw history
     growth never changes default cost.
+    A file-mode marker enables a separate aggregate over direct checkpoints.
     """
     path = _archive_path(path)
     uri = path.as_uri() + "?mode=ro"
@@ -1302,6 +1350,12 @@ def archive_status(path, detail=False):
         facts["disk_free_bytes"] = shutil.disk_usage(path.parent).free
     except OSError:
         pass
+    mode = _read_file_mode(path)
+    if mode is not None:
+        from scripts.ingest.can.can_direct_runner import file_status
+
+        epoch, isolated = mode
+        facts["direct_file"] = {**file_status(path.parent / "files", isolated=isolated), "epoch": epoch}
     return facts
 
 def validate_row(row):
@@ -1601,6 +1655,7 @@ class Worker(threading.Thread):
         self._decode_paused = False
         self.importer = importer
         self.stop_event = threading.Event()
+        self.failed = False
 
     def notify_decode(self):
         """Room freed or new raw may exist: wake the decode loop for one recheck."""
@@ -1700,11 +1755,20 @@ class Worker(threading.Thread):
 
 
     def run(self):
-        threads = [threading.Thread(target=self._upload, name="can-archive-uploader", daemon=True)]
+        def guarded(loop):
+            try:
+                loop()
+            except BaseException:
+                # Let the supervisor drain both roles, without a raw traceback.
+                self.failed = True
+                self.stop_event.set()
+
+        threads = [threading.Thread(target=guarded, args=(self._upload,),
+                                    name="can-archive-uploader", daemon=True)]
         if self.importer is not None:
             threads.extend((
-                threading.Thread(target=self._import, name="can-file-importer", daemon=True),
-                threading.Thread(target=self._reclaim, name="can-file-reclaimer", daemon=True),
+                threading.Thread(target=guarded, args=(self._import,), name="can-file-importer", daemon=True),
+                threading.Thread(target=guarded, args=(self._reclaim,), name="can-file-reclaimer", daemon=True),
             ))
         started = []
         try:
@@ -1739,6 +1803,8 @@ class Worker(threading.Thread):
                     # frontier, so an accept commit landing between the empty
                     # read and the clear still wakes us (no lost wakeup).
                     self._wait_queue(self.archive.decode_ready, self._has_pending)
+        except BaseException:
+            self.failed = True
         finally:
             self.stop_event.set()
             # Keep archive ownership until all in-flight work, including HTTP ACKs, ends.
@@ -1766,6 +1832,12 @@ class Receiver(HTTPServer):
         with archive.connect() as conn:
             if conn.execute("SELECT 1 FROM sessions WHERE vehicle<>? OR collector_id<>? LIMIT 1", (self.vehicle, self.collector_id)).fetchone():
                 raise ConfigurationError("archive_identity_conflicts_with_configuration")
+        configured = _configured_isolated()
+        mode = _read_file_mode(archive.path)
+        isolated = configured if mode is None else mode[1]
+        if configured is not None and configured != isolated:
+            raise ConfigurationError("file_mode_isolation_conflict")
+        archive._isolated_session = isolated
         self.expected_auth = (user + ":" + password).encode()
         self.read_timeout = timeout
         self._slots = threading.BoundedSemaphore(concurrency)
@@ -1971,6 +2043,9 @@ class Handler(BaseHTTPRequestHandler):
                 raise Rejection(400, "invalid_otlp") from None
             if meta["vehicle"] != self.server.vehicle or meta["collector_id"] != self.server.collector_id:
                 raise Rejection(403, "identity_mismatch")
+            isolated = self.server.archive._isolated_session
+            if isolated is not None and isolated == (meta["vehicle"], meta["collector_id"], meta["session_id"]):
+                raise Rejection(409, "session_isolated")
             self.server.archive.accept(meta, chunks)
             self.reply(200, success_response(), protobuf=True)
         except Rejection as exc:
@@ -2005,6 +2080,9 @@ class Handler(BaseHTTPRequestHandler):
                 raise Rejection(403, "identity_mismatch")
             if vehicles[0] != self.server.vehicle or collectors[0] != self.server.collector_id:
                 raise Rejection(403, "identity_mismatch")
+            isolated = self.server.archive._isolated_session
+            if put and isolated is not None and isolated == (vehicles[0], collectors[0], session_id):
+                raise Rejection(409, "session_isolated")
             if self.headers.get_all("Transfer-Encoding") or self.headers.get_all("Content-Encoding"):
                 raise Rejection(400, "invalid_content_encoding")
             if not put:
@@ -2135,44 +2213,90 @@ def _run_work(args):
             or not 1 <= args.outbox_limit <= 20000 or args.max_body_bytes < 1
             or not math.isfinite(retry_interval) or retry_interval <= 0):
         raise ConfigurationError("invalid_receiver_limits")
+    if args.session_workers < 1:
+        raise ConfigurationError("invalid_session_workers")
     _check_watermarks(args.outbox_high_rows, args.outbox_low_rows,
                       args.outbox_high_bytes, args.outbox_low_bytes)
     db_user, db_password = _credentials("GREPTIME")
     from scripts.ingest.can.can_decoder import Decoder
-    decoder = Decoder(args.dbc, args.definitions)
-    greptime = Greptime(args.greptime_url, args.greptime_db, db_user, db_password,
-                        args.greptime_timeout, args.max_body_bytes)
+    connection = (args.greptime_url, args.greptime_db, db_user, db_password,
+                  args.greptime_timeout, args.max_body_bytes)
+    greptime = Greptime(*connection)
     with _role_archive(args, worker_locks) as archive:
+        if not args.file_direct and _read_file_mode(archive.path) is not None:
+            raise ConfigurationError("archive_requires_file_direct")
+        decoder = Decoder(args.dbc, args.definitions)
+        importer = None
+        if args.file_direct:
+            from scripts.ingest.can.can_direct_migrate import prepare_file_mode
+            from scripts.ingest.can.can_direct_runner import run_files
+            from scripts.ingest.can.can_receiver import ConfigurationError as MigrationError
+
+            try:
+                prepare_file_mode(archive, decoder, isolated=_configured_isolated())
+            except MigrationError as exc:
+                raise ConfigurationError(str(exc)) from None
+            mode = _read_file_mode(archive.path)
+            if mode is None:
+                raise ConfigurationError("file_mode_invalid_marker")
+            _, archive._isolated_session = mode
+            archive._fresh_dirty_generation = True
         archive.register_epoch(decoder)
+        if not args.file_direct and not args.no_file_import:
+            importer = FileImporter(archive)
         worker = Worker(archive, decoder, greptime, args.worker_interval, args.outbox_limit, args.max_body_bytes,
                         high_rows=args.outbox_high_rows, low_rows=args.outbox_low_rows,
                         high_bytes=args.outbox_high_bytes, low_bytes=args.outbox_low_bytes,
-                        retry_interval=retry_interval, importer=FileImporter(archive))
+                        retry_interval=retry_interval, importer=importer)
         previous_term = signal.getsignal(signal.SIGTERM)
         previous_int = signal.getsignal(signal.SIGINT)
+        stop_requested = False
 
         def _stop(signum, frame):
-            worker.stop_event.set()
+            # Do not re-enter an Event or Condition lock from a signal handler.
+            nonlocal stop_requested
+            stop_requested = True
         signal.signal(signal.SIGTERM, _stop)
         signal.signal(signal.SIGINT, _stop)
-        worker.start()
-        print(_json({"worker": "ready"}), flush=True)
         try:
-            while worker.is_alive():
-                worker.join(timeout=0.5)
+            worker.start()
+            print(_json({"worker": "ready"}), flush=True)
+            if args.file_direct and not stop_requested:
+                with ThreadPoolExecutor(max_workers=1) as scheduler:
+                    files = scheduler.submit(run_files, archive.path.parent / "files",
+                                             args.dbc, args.definitions, connection,
+                                             args.session_workers, args.worker_interval, worker.stop_event,
+                                             isolated=archive._isolated_session)
+                    try:
+                        while not stop_requested and worker.is_alive() and not files.done():
+                            worker.join(timeout=0.25)
+                    finally:
+                        worker.stop_event.set()
+                    try:
+                        files.result()
+                    except Exception:
+                        raise ConfigurationError("direct_file_worker_failure") from None
+            else:
+                while not stop_requested and worker.is_alive():
+                    worker.join(timeout=0.25)
         finally:
             worker.stop_event.set()
-            worker.join()
+            if worker.ident is not None:
+                worker.join()
             greptime.close()
             signal.signal(signal.SIGTERM, previous_term)
             signal.signal(signal.SIGINT, previous_int)
+        if worker.failed:
+            raise ConfigurationError("legacy_worker_failure")
     return 0
 
 
 def _run_redecode(args):
     from scripts.ingest.can.can_decoder import Decoder
-    decoder = Decoder(args.dbc, args.definitions)
     with _role_archive(args, worker_locks) as archive:
+        if _read_file_mode(archive.path) is not None:
+            raise ConfigurationError("re-decode_unavailable_in_file_mode")
+        decoder = Decoder(args.dbc, args.definitions)
         archive.register_epoch(decoder, explicit=True)
         while archive.decode_once(decoder):
             pass
@@ -2206,6 +2330,11 @@ def main(argv=None):
         command.add_argument("--raw-cache-mib", type=int, default=256 if command is work else 0)
     work.add_argument("--greptime-url", required=True)
     work.add_argument("--greptime-db", required=True)
+    file_mode = work.add_mutually_exclusive_group()
+    file_mode.add_argument("--file-direct", action="store_true", help="decode Pi files without SQLite")
+    file_mode.add_argument("--no-file-import", action="store_true",
+                           help="pre-migration SQLite drain with the receiver stopped")
+    work.add_argument("--session-workers", type=int, default=4, help="parallel Pi file sessions")
     work.add_argument("--worker-interval", type=float, default=1)
     work.add_argument("--greptime-timeout", type=float, default=60)
     work.add_argument("--outbox-limit", type=int, default=20000)

@@ -3,7 +3,7 @@ services:
     image: ${CAN_RECEIVER_IMAGE:-python:3.12.8-slim-bookworm}
     profiles: [can-receiver]
     labels:
-      datalake.can-receiver-revision: "31"
+      datalake.can-receiver-revision: "33"
     volumes:
       - receiver-venv:/opt/venv
       - receiver-code:/app
@@ -16,13 +16,23 @@ services:
         target: /source/can_otlp_wire.py
       - source: can_files_py
         target: /source/can_files.py
+      - source: can_direct_py
+        target: /source/can_direct.py
+      - source: can_direct_migrate_py
+        target: /source/can_direct_migrate.py
+      - source: can_direct_runner_py
+        target: /source/can_direct_runner.py
     command:
       - /bin/sh
       - -ec
       - >-
         mkdir -p /app/scripts/ingest/can;
-        cp /source/can_receiver.py /source/can_decoder.py /source/can_otlp_wire.py /source/can_files.py /app/scripts/ingest/can/;
-        chmod 0444 /app/scripts/ingest/can/can_receiver.py /app/scripts/ingest/can/can_decoder.py /app/scripts/ingest/can/can_otlp_wire.py /app/scripts/ingest/can/can_files.py;
+        cp /source/can_receiver.py /source/can_decoder.py /source/can_otlp_wire.py /source/can_files.py
+        /source/can_direct.py /source/can_direct_migrate.py /source/can_direct_runner.py /app/scripts/ingest/can/;
+        chmod 0444 /app/scripts/ingest/can/can_receiver.py /app/scripts/ingest/can/can_decoder.py
+        /app/scripts/ingest/can/can_otlp_wire.py /app/scripts/ingest/can/can_files.py
+        /app/scripts/ingest/can/can_direct.py /app/scripts/ingest/can/can_direct_migrate.py
+        /app/scripts/ingest/can/can_direct_runner.py;
         printf '%s' 'cantools==40.7.1 opentelemetry-proto==1.38.0' > /tmp/.can_receiver_want;
         if test -f /opt/venv/.can_receiver_ready &&
         cmp -s /tmp/.can_receiver_want /opt/venv/.can_receiver_ready; then exit 0; fi;
@@ -39,7 +49,7 @@ services:
       can-receiver-deps:
         condition: service_completed_successfully
     labels:
-      datalake.can-receiver-revision: "31"
+      datalake.can-receiver-revision: "33"
     user: "10001:10001"
     read_only: true
     tmpfs:
@@ -58,6 +68,7 @@ services:
       CAN_OTLP_PASSWORD: ${CAN_OTLP_PASSWORD:-}
       CAN_VEHICLE: ${CAN_VEHICLE:-}
       CAN_COLLECTOR_ID: ${CAN_COLLECTOR_ID:-}
+      CAN_FILE_ISOLATE: ${CAN_FILE_ISOLATE:-}
     working_dir: /app
     command:
       - /opt/venv/bin/python
@@ -88,7 +99,7 @@ services:
       can-receiver-deps:
         condition: service_completed_successfully
     labels:
-      datalake.can-receiver-revision: "31"
+      datalake.can-receiver-revision: "33"
     user: "10001:10001"
     read_only: true
     tmpfs:
@@ -108,6 +119,7 @@ services:
       GREPTIME_DB: ${GREPTIME_DB:-}
       GREPTIME_USER: ${GREPTIME_USER:-}
       GREPTIME_PASSWORD: ${GREPTIME_PASSWORD:-}
+      CAN_FILE_ISOLATE: ${CAN_FILE_ISOLATE:-}
       CAN_OUTBOX_HIGH_ROWS: ${CAN_OUTBOX_HIGH_ROWS:-20000}
       CAN_OUTBOX_LOW_ROWS: ${CAN_OUTBOX_LOW_ROWS:-15000}
       CAN_OUTBOX_HIGH_BYTES: ${CAN_OUTBOX_HIGH_BYTES:-33554432}
@@ -118,6 +130,9 @@ services:
       - -m
       - scripts.ingest.can.can_receiver
       - work
+      - --file-direct
+      - --session-workers
+      - ${CAN_FILE_WORKERS:-4}
       - --database
       - /data/raw.sqlite3
       - --raw-cache-mib
@@ -158,6 +173,12 @@ configs:
     x-source: scripts/ingest/can/can_otlp_wire.py
   can_files_py:
     x-source: scripts/ingest/can/can_files.py
+  can_direct_py:
+    x-source: scripts/ingest/can/can_direct.py
+  can_direct_migrate_py:
+    x-source: scripts/ingest/can/can_direct_migrate.py
+  can_direct_runner_py:
+    x-source: scripts/ingest/can/can_direct_runner.py
 
 volumes:
   receiver-venv:

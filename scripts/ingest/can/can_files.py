@@ -394,9 +394,6 @@ class FileStore:
         _private_dir(self.root, True)
         _private_dir(self.root / vehicle, True)
         _private_dir(self.root / vehicle / collector_id, True)
-        with archive.connect() as conn:
-            conn.executescript(_FILE_SCHEMA)
-            conn.commit()
 
     def _namespace(self, session_id, create):
         base = self.root / self.vehicle / self.collector_id / session_id
@@ -414,7 +411,8 @@ class FileStore:
         _check_names(session_id, filename)
         return self.root / self.vehicle / self.collector_id / session_id / filename
 
-    def _read_exact(self, path, limit):
+    @staticmethod
+    def _read_exact(path, limit):
         """Bounded O_NOFOLLOW read; symlinks refuse as 404, never followed."""
         fd = _open_nofollow(path)
         try:
@@ -431,11 +429,12 @@ class FileStore:
         finally:
             os.close(fd)
 
-    def _read_committed(self, sidecar):
+    @staticmethod
+    def _read_committed(sidecar):
         if sidecar.is_symlink():
             raise FileRejection(404, "not_found")
         try:
-            raw = self._read_exact(sidecar, 32)
+            raw = FileStore._read_exact(sidecar, 32)
         except FileRejection as exc:
             if exc.status == 404:
                 return 0
@@ -600,7 +599,8 @@ class FileStore:
                 ack.update(accepted_offset=offset, accepted_length=len(body))
                 return ack
 
-    def _write_atomic(self, directory, target, body):
+    @staticmethod
+    def _write_atomic(directory, target, body):
         """Stage + fsync + rename + dirsync; torn files are never committed."""
         if target.is_symlink():
             raise FileRejection(404, "not_found")
@@ -654,41 +654,28 @@ class FileImporter:
         self._reclaim_burst = 0
         self.reclaim_scan_complete = False
         self._active = deque()
+        self._idle = {}
         self._since_scan = 16
         with archive.connect() as conn:
             conn.executescript(_FILE_SCHEMA)
             conn.commit()
 
     def _scan(self):
-        found = []
         if not self.root.is_dir() or self.root.is_symlink():
-            return found
-        try:
-            vehicles = sorted(self.root.iterdir())
-        except OSError:
-            return found
-        for vehicle in vehicles:
-            if vehicle.is_symlink() or not vehicle.is_dir() \
-                    or not _IDENTITY.fullmatch(vehicle.name):
-                continue
+            return []
+
+        def directories(parent):
             try:
-                collectors = sorted(vehicle.iterdir())
+                with os.scandir(parent) as entries:
+                    return sorted(e.name for e in entries if _IDENTITY.fullmatch(e.name)
+                                  and e.is_dir(follow_symlinks=False))
             except OSError:
-                continue
-            for collector in collectors:
-                if collector.is_symlink() or not collector.is_dir() \
-                        or not _IDENTITY.fullmatch(collector.name):
-                    continue
-                try:
-                    sessions = sorted(collector.iterdir())
-                except OSError:
-                    continue
-                for session in sessions:
-                    if session.is_symlink() or not session.is_dir() \
-                            or not _IDENTITY.fullmatch(session.name):
-                        continue
-                    found.append((vehicle.name, collector.name, session.name))
-        return found
+                return []
+
+        return [(vehicle, collector, session)
+                for vehicle in directories(self.root)
+                for collector in directories(self.root / vehicle)
+                for session in directories(self.root / vehicle / collector)]
 
     def errors(self):
         with self._archive.connect() as conn:
@@ -719,6 +706,7 @@ class FileImporter:
                         return True
             self._since_scan = 0
             sessions = self._scan()
+            self._idle = {key: self._idle[key] for key in sessions if key in self._idle}
             if not sessions:
                 return False
             start = sessions.index(self._last) + 1 if self._last in sessions else 0
@@ -748,9 +736,13 @@ class FileImporter:
             self._reclaim_burst = 0
             with self._connect() as conn:
                 row = conn.execute(
-                    "SELECT vehicle,collector_id,session_id FROM file_import_state "
-                    "WHERE (vehicle,collector_id,session_id)>(?,?,?) "
-                    "ORDER BY vehicle,collector_id,session_id LIMIT 1", self._reclaim_last).fetchone()
+                    "SELECT f.vehicle,f.collector_id,f.session_id FROM file_import_state f "
+                    "LEFT JOIN file_reclaim_state r USING(vehicle,collector_id,session_id) "
+                    "LEFT JOIN file_reclaim_proof p USING(vehicle,collector_id,session_id) "
+                    "WHERE (f.vehicle,f.collector_id,f.session_id)>(?,?,?) "
+                    "AND (r.reclaimed IS NULL OR f.file_offset<>r.reclaimed OR r.intent_end<>r.reclaimed "
+                    "OR p.stage<>'done' OR p.end<>r.reclaimed) "
+                    "ORDER BY f.vehicle,f.collector_id,f.session_id LIMIT 1", self._reclaim_last).fetchone()
             if row is None:
                 self._reclaim_last = ("", "", "")
                 self.reclaim_scan_complete = True
@@ -1084,9 +1076,21 @@ class FileImporter:
         directory = self.root / vehicle / collector / session
         capture_path = directory / CAPTURE_FILE
         serial_path = directory / SERIAL_FILE
-        if capture_path.is_symlink() or serial_path.is_symlink():
-            self._fail(vehicle, collector, session, SERIAL_FILE,
-                       "unexpected_symlink", 0)
+        key = (vehicle, collector, session)
+        stamps = []
+        for i, path in enumerate((capture_path, serial_path, directory / (SERIAL_FILE + ".committed"))):
+            try:
+                st = path.lstat()
+            except FileNotFoundError:
+                stamps.append(None)
+            else:
+                if i < 2 and stat.S_ISLNK(st.st_mode):
+                    self._fail(vehicle, collector, session, SERIAL_FILE, "unexpected_symlink", 0)
+                stamps.append((st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+        stamp = tuple(stamps)
+        if stamp == self._idle.get(key):
+            return False
+        self._idle.pop(key, None)
         try:
             fd = _open_nofollow(capture_path)
         except FileRejection as exc:
@@ -1121,10 +1125,10 @@ class FileImporter:
                 "vehicle_firmware": capture["firmware"]}
         with self._connect() as conn:
             return self._import_ready_session(
-                vehicle, collector, session, directory, serial_path, meta, conn)
+                vehicle, collector, session, directory, serial_path, meta, conn, stamp)
 
     def _import_ready_session(self, vehicle, collector, session, directory,
-                              serial_path, meta, conn):
+                              serial_path, meta, conn, stamp):
         cursor = self._cursor(conn, vehicle, collector, session)
         errors = {row["file"]: row for row in conn.execute(
             "SELECT file,error,fail_offset FROM file_import_errors WHERE vehicle=? "
@@ -1174,6 +1178,12 @@ class FileImporter:
             self._clear_error(vehicle, collector, session, SERIAL_FILE)
         if known is not None and known["error"] in _DETERMINISTIC_ERRORS \
                 and known["fail_offset"] == cursor["file_offset"]:
+            return False
+        if cursor["file_offset"] == committed and not errors:
+            # Only cache a clean EOF. A new ledger, capture or serial file
+            # invalidates it, even if a replacement has the same length.
+            if sidecar_raw or stamp[2] is None:
+                self._idle[vehicle, collector, session] = stamp
             return False
         # Import only complete records up to the committed offset.
         end = min(committed, cursor["file_offset"] + self._max_bytes)
