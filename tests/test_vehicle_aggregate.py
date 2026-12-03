@@ -7,6 +7,14 @@ from datetime import datetime, timedelta, timezone
 from scripts.analytics import aggregate as agg
 
 
+def _sqlite_sql(db, statement):
+    result = db.execute(statement.replace("::INTERVAL", ""))
+    if result.description is None:
+        return {"output": [{"affectedrows": result.rowcount}]}
+    return {"output": [{"records": {"schema": {"column_schemas": [
+        {"name": col[0]} for col in result.description]}, "rows": result.fetchall()}}]}
+
+
 def dt(h=0, m=0, s=0):
     return datetime(2026, 9, 20, h, m, s)
 
@@ -308,8 +316,9 @@ class CoordinatorLogicTest(unittest.TestCase):
                 sizes.append(len(rows))
                 return [c[0] for c in cur.description], rows
             seal = agg.parse_ts_ns("2026-01-01 00:00:00")
+            cfg = {"max_rows": 1}
             with patch.object(agg, "fetch_rows", fetch):
-                first = agg._load_pending_dirty(("", "", ""), {"max_rows": 1}, seal)
+                first = agg._load_pending_dirty(("", "", ""), cfg, seal)
                 key = (("7", "can", "e"), agg.parse_ts_ns(stamp))
                 self.assertEqual(first[key], "late")
                 self.assertEqual(len(first), agg.DIRTY_MAX_WINDOWS)
@@ -318,11 +327,11 @@ class CoordinatorLogicTest(unittest.TestCase):
                                (scope[0],))
                     db.execute("INSERT INTO vehicle_aggregate_checkpoint VALUES (?,?,?,?,?)",
                                (agg.ns_to_sql_lit(hour)[1:-1], *scope, generation))
-                second = agg._load_pending_dirty(("", "", ""), {}, seal)
-                self.assertEqual(len(second), 2)
-                # A generation changing behind the previous batch is rediscovered.
                 db.execute("UPDATE vehicle_signal_dirty SET generation='later' WHERE vehicle='7'")
-                self.assertEqual(agg._load_pending_dirty(("", "", ""), {}, seal)[key], "later")
+                second = agg._load_pending_dirty(("", "", ""), cfg, seal)
+                self.assertEqual(len(second), 2)
+                self.assertNotIn(key, second)
+                self.assertEqual(agg._load_pending_dirty(("", "", ""), cfg, seal)[key], "later")
             self.assertLessEqual(max(sizes), agg.DIRTY_MAX_WINDOWS)
 
     def test_missing_coordination_state_fails_before_work_or_checkpoint(self):
@@ -405,9 +414,10 @@ class DirtyBatchTest(unittest.TestCase):
             keys = [(("v", "can", "e"), hour),
                     (("window_start", "can", "e"), hour + 2 * agg.HOUR_NS)]
             def execute(_url, _auth, _database, statement, **_kwargs):
-                db.execute(statement.replace("::INTERVAL", ""))
-            with patch.object(agg, "request_sql", execute), \
-                    patch.object(agg, "guarded_fetch", return_value=([], [])):
+                if "FROM information_schema.ssts_manifest" in statement:
+                    return {"output": [{"records": {"rows": []}}]}
+                return _sqlite_sql(db, statement)
+            with patch.object(agg, "request_sql", execute):
                 agg._rollup_hour_windows(("", "", ""), {"max_rows": 200000}, keys)
             self.assertEqual(db.execute(
                 "SELECT vehicle, window_start, avg_value, sample_count "
@@ -447,10 +457,15 @@ class LegacyMigrationTest(unittest.TestCase):
             db.executemany("INSERT INTO vehicle_agg VALUES (?, ?, 'e', ?, '1h', NULL)",
                            [("a", "fleet", hour), ("a", "fleet", hour),
                             ("b", "fleet", hour), ("c", "can", hour)])
-            db.execute("INSERT INTO vehicle_signal VALUES ('b','fleet','e',?)", (hour,))
+            db.execute("INSERT INTO vehicle_signal VALUES ('b','fleet','e',?)",
+                       ("2026-09-20 10:45:00.000000000",))
             rebuilt = []
 
             def fetch(_url, _auth, _db, sql):
+                if ("SELECT 1 FROM vehicle_signal" in sql
+                        and "event_time >= '2026-09-20 10:00:00.000000000'" in sql
+                        and "event_time < '2026-09-20 11:00:00.000000000'" in sql):
+                    raise agg.SqlError("Too many files to read concurrently: 464, max allowed: 384")
                 result = db.execute(sql)
                 return [column[0] for column in result.description], result.fetchall()
 
@@ -513,11 +528,15 @@ class RollupV2SqlTest(unittest.TestCase):
                  ("2026-09-20 10:00:30.000000000", "v", "invalid", "km/h", 999),
                  ("2026-09-20 10:00:40.000000000", "v", "ok", "m/s", 5),
                  ("2026-09-20 10:01:00.000000000", "v", "ok", "km/h", None),
-                 ("2026-09-20 10:02:00.000000000", "v", "ok", "km/h", 100),
+                 ("2026-09-20 10:30:00.000000000", "v", "ok", "km/h", 100),
                  ("2026-09-20 10:00:10.000000000", "other", "ok", "km/h", 75)])
 
             def execute(_url, _auth, _database, statement, **_kwargs):
-                db.execute(statement.replace("::INTERVAL", ""))
+                if (statement.startswith("SELECT date_bin")
+                        and " FROM vehicle_signal WHERE event_time >= '2026-09-20 10:00:00.000000000' AND "
+                            "event_time < '2026-09-20 11:00:00.000000000'" in statement):
+                    raise agg.SqlError("Too many files to read concurrently: 464, max allowed: 384")
+                return _sqlite_sql(db, statement)
 
             hour = agg.parse_ts_ns("2026-09-20 10:00:00")
             scopes = [(("v", "can", "e"), hour),
@@ -539,6 +558,18 @@ class RollupV2SqlTest(unittest.TestCase):
                     AND quality='ok' AND unit='km/h'""").fetchone()
                 self.assertAlmostEqual(hour[0], 130 / 3)
                 self.assertEqual(hour[1:], (10, 100, 3))
+                before = db.execute("SELECT * FROM vehicle_agg ORDER BY rowid").fetchall()
+
+                def read_interrupted(url, auth, database, statement, **kwargs):
+                    if (statement.startswith("SELECT date_bin") and
+                            "event_time >= '2026-09-20 10:30:00.000000000'" in statement):
+                        raise agg.SqlError("second scan timed out")
+                    return execute(url, auth, database, statement, **kwargs)
+
+                with patch.object(agg, "request_sql", read_interrupted):
+                    with self.assertRaisesRegex(agg.SqlError, "second scan timed out"):
+                        agg._rollup_hour_windows(("", "", ""), {}, scopes[:1])
+                self.assertEqual(db.execute("SELECT * FROM vehicle_agg ORDER BY rowid").fetchall(), before)
                 db.execute("UPDATE vehicle_signal SET quality='ok'"
                            " WHERE vehicle='v' AND quality='invalid'")
                 agg._rollup_hour_windows(("", "", ""), {}, scopes[:1])

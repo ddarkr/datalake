@@ -115,7 +115,7 @@ services:
     - server
     cpus: ${AGG_CPUS:-1.0}
     labels:
-      datalake.aggregate-revision: '50'
+      datalake.aggregate-revision: '52'
     depends_on:
       greptimedb:
         condition: service_started
@@ -2563,7 +2563,8 @@ configs:
       # them); floats and bools are refused, never guessed.
 
       EPOCH_DT = dt.datetime(1970, 1, 1)
-      HOUR_NS = 3_600_000_000_000
+      MINUTE_NS = 60_000_000_000
+      HOUR_NS = 60 * MINUTE_NS
       _NS_STR_RE = re.compile(
           r"^(\d{4})-(\d{2})-(\d{2})"
           r"(?:[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?)?Z?$$")
@@ -2818,10 +2819,11 @@ configs:
           return None
 
 
-      def fetch_rows(base_url, auth, db, stmt):
+      def fetch_rows(base_url, auth, db, stmt, *, timeout=None):
           """Returns (columns, rows); timestamp-typed ints normalized to datetime
           via column_schemas data_type (ns/ms/us/s, integer math, never float)."""
-          payload = request_sql(base_url, auth, db, stmt)
+          payload = (request_sql(base_url, auth, db, stmt) if timeout is None else
+                     request_sql(base_url, auth, db, stmt, timeout=timeout))
           rec = payload["output"][0].get("records")
           if not isinstance(rec, dict):
               raise SqlError("malformed response: records is not an object")
@@ -3668,26 +3670,81 @@ configs:
       ROLLUP_FORMAT_VERSION = 2
 
 
-      def vehicle_agg_sql(raw, hour_sealed=None):
-          """Read raw once; build the two constant resolutions before streaming it."""
-          window = ("CASE WHEN r.resolution = '1m' THEN v.minute_start"
-                    " ELSE v.hour_start END")
-          groups = ("v.vehicle, v.path, v.source, v.decode_epoch,"
-                    " v.source_field, v.quality, v.unit")
-          sealed = (" WHERE r.resolution = '1m' OR v.hour_start < " + str_lit(hour_sealed)
-                    if hour_sealed is not None else "")
-          return ("INSERT INTO vehicle_agg (window_start, resolution, vehicle, path, source,"
-                  " decode_epoch, source_field, quality, unit_key, avg_value, min_value,"
-                  " max_value, sample_count, unit, rollup_version) SELECT "
-                  + window + " AS window_start, r.resolution, " + groups
-                  + ", AVG(v.value_num), MIN(v.value_num), MAX(v.value_num),"
-                  " COUNT(v.value_num), MAX(v.unit), " + str(ROLLUP_FORMAT_VERSION)
-                  + " FROM (SELECT '1m' AS resolution UNION ALL SELECT '1h' AS resolution) r"
-                  " CROSS JOIN (SELECT date_bin('60s'::INTERVAL, event_time) AS minute_start,"
-                  " date_bin('1h'::INTERVAL, event_time) AS hour_start,"
-                  " vehicle, path, source, decode_epoch, source_field, quality, unit, value_num"
-                  " FROM vehicle_signal WHERE (" + raw + ")) v" + sealed
-                  + " GROUP BY " + window + ", r.resolution, " + groups)
+      _VEHICLE_GROUPS = ("vehicle", "path", "source", "decode_epoch", "source_field",
+                         "quality", "unit")
+      _VEHICLE_ROLLUP_COLUMNS = ("window_start", "resolution", *_VEHICLE_GROUPS[:-1],
+                                 "unit_key", "avg_value", "min_value", "max_value",
+                                 "sample_count", "unit", "rollup_version")
+
+
+      def _time_range(column, start, end):
+          return (column + " >= " + ns_to_sql_lit(start)
+                  + " AND " + column + " < " + ns_to_sql_lit(end))
+
+
+      def _scan_slices(read, start, end, step, *, first_cut=None):
+          """Split only an engine-rejected scan, at an exact bucket boundary."""
+          if start >= end:
+              return
+          try:
+              result = read(start, end)
+          except SqlError as error:
+              if "Too many files to read concurrently" not in str(error):
+                  raise
+              mid = first_cut() if first_cut else None
+              if mid is None or not start < mid < end:
+                  mid = (start + end) // (2 * step) * step
+              if not start < mid < end:
+                  raise
+              yield from _scan_slices(read, start, mid, step)
+              yield from _scan_slices(read, mid, end, step)
+          else:
+              yield result
+
+
+      def _vehicle_rollup_row(window, resolution, tags, total, low, high, count):
+          return (ns_to_sql_lit(window), str_lit(resolution), *map(str_lit, tags),
+                  num_lit(total / count if count else None), num_lit(low), num_lit(high),
+                  num_lit(count), str_lit(tags[-1]), str(ROLLUP_FORMAT_VERSION))
+
+
+      def _replace_vehicle_rollups(ctx, cfg, start, end, hour_seal, raw, target, *, timeout=120):
+          """Stage complete minute statistics before replacing either resolution."""
+          groups = ", ".join(_VEHICLE_GROUPS)
+          max_rows = cfg.get("max_rows", 200000)
+          rows, hours = [], {}
+
+          def read(lo, hi):
+              return guarded_fetch(*ctx,
+                  "SELECT date_bin('60s'::INTERVAL, event_time) AS minute_start, " + groups
+                  + ", SUM(value_num), MIN(value_num), MAX(value_num), COUNT(value_num)"
+                  " FROM vehicle_signal WHERE " + _time_range("event_time", lo, hi)
+                  + " AND (" + raw + ") GROUP BY minute_start, " + groups,
+                  max_rows - len(rows), timeout=timeout)[1]
+
+          for part in _scan_slices(read, start, end, MINUTE_NS):
+              for stamp, vehicle, path, source, epoch, field, quality, unit, total, low, high, count in part:
+                  minute = parse_ts_ns(stamp)
+                  if minute is None:
+                      raise SqlError("malformed vehicle rollup minute")
+                  tags = (vehicle, path, source, epoch, field, quality, unit)
+                  rows.append(_vehicle_rollup_row(minute, "1m", tags, total, low, high, count))
+                  hour = floor_hour_ns(minute)
+                  if hour >= hour_seal:
+                      continue
+                  stats = hours.setdefault((hour, tags), [0, None, None, 0])
+                  if count:
+                      stats[0] += total
+                      stats[1] = low if stats[1] is None else min(stats[1], low)
+                      stats[2] = high if stats[2] is None else max(stats[2], high)
+                      stats[3] += count
+          rows.extend(_vehicle_rollup_row(hour, "1h", tags, *stats)
+                      for (hour, tags), stats in hours.items())
+
+          delete = "DELETE FROM vehicle_agg WHERE (" + target + ") AND rollup_version"
+          request_sql(*ctx, delete + " = 2", timeout=120)
+          insert_rows(*ctx, "vehicle_agg", _VEHICLE_ROLLUP_COLUMNS, rows)
+          request_sql(*ctx, delete + " IS NULL", timeout=120)
 
 
       def home_agg_sql(table, time_col, entity_col, value_col, resolution, interval,
@@ -4249,9 +4306,10 @@ configs:
           return parse_ts(rows[0][0])
 
 
-      def guarded_fetch(base_url, auth, db, stmt, max_rows):
-          cols, rows = fetch_rows(base_url, auth, db, stmt.rstrip().rstrip(";") +
-                                  " LIMIT " + str(max_rows + 1))
+      def guarded_fetch(base_url, auth, db, stmt, max_rows, *, timeout=None):
+          query = stmt.rstrip().rstrip(";") + " LIMIT " + str(max_rows + 1)
+          cols, rows = (fetch_rows(base_url, auth, db, query) if timeout is None else
+                        fetch_rows(base_url, auth, db, query, timeout=timeout))
           if len(rows) > max_rows:
               raise SqlError("row cap exceeded (%d > %d): refusing partial write"
                              % (len(rows), max_rows))
@@ -5634,50 +5692,20 @@ configs:
 
 
       def _vehicle_rollup(ctx, cfg, exclude=None):
-          base_url, auth, db = ctx
           now = utcnow()
-          aligned = floor_hour(now - dt.timedelta(hours=cfg["lookback_h"]))
-          cut = aligned.strftime("%Y-%m-%d %H:%M:%S")
-          seal_m = floor_minute(now).strftime("%Y-%m-%d %H:%M:%S")
-          seal_h = floor_hour(now).strftime("%Y-%m-%d %H:%M:%S")
-          filt = " AND NOT COALESCE(source = 'can', false)"
+          start = dt_to_ns(floor_hour(now - dt.timedelta(hours=cfg["lookback_h"])))
+          end = dt_to_ns(floor_minute(now))
+          hour_seal = dt_to_ns(floor_hour(now))
+          filt = "NOT COALESCE(source = 'can', false)"
           excluded = {_scope_tuple(s) for s in (exclude or [])}
           excluded = {s for s in excluded if s is not None}
           if excluded:
               filt += " AND NOT (" + _dirty_scope_predicate(excluded) + ")"
-          # Same scope columns exist on vehicle_agg, so the filter applies to both
-          # the deletes and the rebuilds: corrected quality/unit/source_field
-          # groups leave no stale rows, and all CAN sources are never touched
-          # here. Per-resolution deletes match each sealed range, so no
-          # transient gap past the 1h seal. Legacy rows are cleaned after insertion,
-          # but v2 rows with all-NULL added key tags can overwrite a legacy row
-          # during insertion, before that cleanup.
-          request_sql(base_url, auth, db,
-                      "DELETE FROM vehicle_agg WHERE resolution = '1m'"
-                      " AND rollup_version = 2"
-                      " AND window_start >= '" + cut + "'"
-                      " AND window_start < '" + seal_m + "'" + filt, timeout=120)
-          request_sql(base_url, auth, db,
-                      "DELETE FROM vehicle_agg WHERE resolution = '1h'"
-                      " AND rollup_version = 2"
-                      " AND window_start >= '" + cut + "'"
-                      " AND window_start < '" + seal_h + "'" + filt, timeout=120)
-          request_sql(base_url, auth, db,
-                      vehicle_agg_sql("event_time >= " + str_lit(cut)
-                                      + " AND event_time < " + str_lit(seal_m) + filt,
-                                      hour_sealed=seal_h), timeout=120)
-          migrated = _migrate_legacy_hours(ctx, cfg, excluded)
-          request_sql(base_url, auth, db,
-                      "DELETE FROM vehicle_agg WHERE resolution = '1m'"
-                      " AND rollup_version IS NULL"
-                      " AND window_start >= '" + cut + "'"
-                      " AND window_start < '" + seal_m + "'" + filt, timeout=120)
-          request_sql(base_url, auth, db,
-                      "DELETE FROM vehicle_agg WHERE resolution = '1h'"
-                      " AND rollup_version IS NULL"
-                      " AND window_start >= '" + cut + "'"
-                      " AND window_start < '" + seal_h + "'" + filt, timeout=120)
-          return 2 + migrated
+          target = (_time_range("window_start", start, end) + " AND " + filt
+                    + " AND (resolution = '1m' OR (resolution = '1h' AND window_start < "
+                    + ns_to_sql_lit(hour_seal) + "))")
+          _replace_vehicle_rollups(ctx, cfg, start, end, hour_seal, filt, target)
+          return 2 + _migrate_legacy_hours(ctx, cfg, excluded)
 
 
       # Bounded legacy (NULL rollup_version) migration for the legacy non-CAN
@@ -5686,6 +5714,14 @@ configs:
       LEGACY_MIGRATE_HOURS = 24
       _legacy_migrate_cursor = None
       _legacy_migrate_context = None
+
+
+      def _after_key(columns, values):
+          return " AND (" + " OR ".join(
+              "(" + " AND ".join(
+                  [columns[j] + " = " + values[j] for j in range(i)]
+                  + [column + " > " + values[i]]) + ")"
+              for i, column in enumerate(columns)) + ")"
 
 
       def _migrate_legacy_hours(ctx, cfg, excluded):
@@ -5707,14 +5743,8 @@ configs:
           after = ""
           if _legacy_migrate_cursor is not None:
               hour, vehicle, source, epoch = _legacy_migrate_cursor
-              columns = ("window_start", "vehicle", "source", "decode_epoch")
-              values = (ns_to_sql_lit(hour), str_lit(vehicle), str_lit(source),
-                        str_lit(epoch))
-              after = " AND (" + " OR ".join(
-                  "(" + " AND ".join(
-                      [columns[j] + " = " + values[j] for j in range(i)]
-                      + [columns[i] + " > " + values[i]]) + ")"
-                  for i in range(len(columns))) + ")"
+              after = _after_key(("window_start", "vehicle", "source", "decode_epoch"),
+                                 (ns_to_sql_lit(hour), str_lit(vehicle), str_lit(source), str_lit(epoch)))
           try:
               cols, rows = fetch_rows(
                   base_url, auth, db,
@@ -5748,15 +5778,13 @@ configs:
           migrated = 0
           for scope, hour_ns in candidates:
               v, src, epoch = scope
+              def read(lo, hi):
+                  return fetch_rows(base_url, auth, db,
+                      "SELECT 1 FROM vehicle_signal WHERE vehicle = " + str_lit(v)
+                      + " AND source = " + str_lit(src) + " AND decode_epoch = " + str_lit(epoch)
+                      + " AND " + _time_range("event_time", lo, hi) + " LIMIT 1")[1]
               try:
-                  _, probe = fetch_rows(
-                      base_url, auth, db,
-                      "SELECT 1 FROM vehicle_signal WHERE vehicle = "
-                      + str_lit(v) + " AND source = " + str_lit(src)
-                      + " AND decode_epoch = " + str_lit(epoch)
-                      + " AND event_time >= " + ns_to_sql_lit(hour_ns)
-                      + " AND event_time < " + ns_to_sql_lit(hour_ns + HOUR_NS)
-                      + " LIMIT 1")
+                  probe = any(_scan_slices(read, hour_ns, hour_ns + HOUR_NS, MINUTE_NS))
               except SqlError as e:
                   if is_missing_table(e):
                       return migrated
@@ -5829,45 +5857,52 @@ configs:
 
 
       def _load_pending_dirty(ctx, cfg, seal_ns):
-          """Return at most one work batch, excluding completed history in SQL.
+          """Page by event time and exact key; wrap so late generations remain eligible."""
+          columns = ("d.window_start", "d.vehicle", "d.source", "d.decode_epoch")
+          cursor = cfg.get("_dirty_cursor")
+          start = cursor[0] if cursor is not None else 0
+          after = (_after_key(columns, (ns_to_sql_lit(start), *map(str_lit, cursor[1:])))
+                   if cursor is not None else "")
+          filt = " AND d.vehicle = " + str_lit(cfg["vehicle"]) if cfg.get("vehicle") else ""
+          pending = {}
+          remaining = DIRTY_MAX_WINDOWS
 
-          GreptimeDB 1.2 supports LEFT JOIN (reference/sql/join). Join the full
-          immutable key AND generation: a concurrent newer dirty generation cannot
-          be hidden by an older checkpoint. Per-hour rechecks still fence writes.
-          No cursor/time cutoff: late changes to any historical hour stay eligible.
-          """
-          base_url, auth, db = ctx
-          filt = ""
-          if cfg.get("vehicle"):
-              filt = " AND d.vehicle = " + str_lit(cfg["vehicle"])
-          # Both tables are initialized by db-init. Missing coordination state is
-          # a section failure, never evidence that the dirty backlog is empty.
-          cols, rows = fetch_rows(
-              base_url, auth, db,
-              "SELECT d.window_start, d.vehicle, d.source, d.decode_epoch, d.generation"
-              " FROM " + DIRTY_TABLE + " d LEFT JOIN " + CHECKPOINT_TABLE + " c"
-              " ON d.window_start = c.window_start AND d.vehicle = c.vehicle"
-              " AND d.source = c.source AND d.decode_epoch = c.decode_epoch"
-              " AND d.generation = c.applied_generation"
-              " WHERE c.applied_generation IS NULL AND d.source = 'can'"
-              " AND d.generation IS NOT NULL AND d.generation <> ''"
-              " AND d.window_start < " + ns_to_sql_lit(seal_ns) + filt
-              + " ORDER BY d.window_start, d.vehicle, d.source, d.decode_epoch"
-              + " LIMIT " + str(DIRTY_MAX_WINDOWS))
-          idx = {c: i for i, c in enumerate(cols)}
-          out = {}
-          for r in rows:
-              def col(name):
-                  return r[idx[name]] if name in idx else None
-              hour = parse_ts_ns(col("window_start"))
-              scope = _scope_tuple((col("vehicle"), col("source"), col("decode_epoch")))
-              if hour is None or scope is None or not _is_can_scope(scope):
-                  continue
-              gen = col("generation")
-              if not isinstance(gen, str) or not gen:
-                  continue
-              out[(scope, floor_hour_ns(hour))] = gen
-          return out
+          def read(lo, hi):
+              return fetch_rows(*ctx,
+                  "SELECT " + ", ".join(columns) + ", d.generation"
+                  " FROM " + DIRTY_TABLE + " d LEFT JOIN " + CHECKPOINT_TABLE + " c"
+                  " ON d.window_start = c.window_start AND d.vehicle = c.vehicle"
+                  " AND d.source = c.source AND d.decode_epoch = c.decode_epoch"
+                  " AND d.generation = c.applied_generation AND " + _time_range("c.window_start", lo, hi)
+                  + " WHERE c.applied_generation IS NULL AND d.source = 'can'"
+                  " AND d.generation IS NOT NULL AND d.generation <> '' AND "
+                  + _time_range("d.window_start", lo, hi) + filt + after
+                  + " ORDER BY " + ", ".join(columns) + " LIMIT " + str(remaining))[1]
+
+          def oldest_sst_hour():
+              # Only a split point: the earlier slice can hold unflushed late data.
+              _, rows = fetch_rows(*ctx,
+                  "SELECT MIN(min_ts) FROM information_schema.ssts_manifest"
+                  " WHERE visible=true AND table_id=(SELECT table_id FROM information_schema.tables"
+                  " WHERE table_schema=" + str_lit(ctx[2]) + " AND table_name="
+                  + str_lit(DIRTY_TABLE) + ")")
+              stamp = parse_ts_ns(rows[0][0]) if rows else None
+              return floor_hour_ns(stamp) if stamp is not None else None
+
+          for rows in _scan_slices(read, start, seal_ns, HOUR_NS,
+                                  first_cut=oldest_sst_hour if cursor is None else None):
+              for stamp, vehicle, source, epoch, generation in rows:
+                  hour = parse_ts_ns(stamp)
+                  scope = _scope_tuple((vehicle, source, epoch))
+                  if hour is None or not _is_can_scope(scope) or not isinstance(generation, str) or not generation:
+                      raise SqlError("malformed vehicle dirty generation")
+                  pending[(scope, floor_hour_ns(hour))] = generation
+              remaining -= len(rows)
+              if remaining == 0:
+                  cfg["_dirty_cursor"] = (hour, *scope)
+                  return pending
+          cfg.pop("_dirty_cursor", None)
+          return pending
 
 
 
@@ -6021,15 +6056,14 @@ configs:
           chunk_from, raw_end = dt_to_ns(raw_from), dt_to_ns(seal)
           while chunk_from < raw_end:
               chunk_end = min(chunk_from + HOUR_NS, raw_end)
-              cols, chunk_rows, _schema = _fetch_vehicle_raw(
-                  base_url, auth, db,
-                  "SELECT event_time, vehicle, path, source, decode_epoch, value_num,"
-                  " value_bool, unit FROM vehicle_signal"
-                  " WHERE event_time >= " + ns_to_sql_lit(chunk_from)
-                  + " AND event_time < " + ns_to_sql_lit(chunk_end)
-                  + " AND path IN (" + ", ".join(str_lit(p) for p in wanted) + ")"
-                  + filt + " ORDER BY event_time", cfg["max_rows"] - len(rows))
-              rows.extend(chunk_rows)
+              def read(lo, hi):
+                  return _fetch_vehicle_raw(base_url, auth, db,
+                      "SELECT event_time, vehicle, path, source, decode_epoch, value_num,"
+                      " value_bool, unit FROM vehicle_signal WHERE " + _time_range("event_time", lo, hi)
+                      + " AND path IN (" + ", ".join(str_lit(p) for p in wanted) + ")"
+                      + filt + " ORDER BY event_time", cfg["max_rows"] - len(rows))
+              for cols, chunk_rows, _schema in _scan_slices(read, chunk_from, chunk_end, MINUTE_NS):
+                  rows.extend(chunk_rows)
               chunk_from = chunk_end
           groups = group_vehicle_rows(cols, rows, paths)
           for key in [k for k in groups if _scope_tuple(k) in excluded]:
@@ -6177,12 +6211,7 @@ configs:
 
 
       def _rollup_hour_windows(ctx, cfg, scopes_hours):
-          """Read the exact dirty (scope, hour) union once for both resolutions.
-
-          Existing v2 rows are deleted before both resolutions are inserted; legacy
-          rows are cleaned afterward. Because rollup_version is not a key, an INSERT
-          with all-NULL added key tags can overwrite a legacy row before cleanup.
-          Returns hours successfully rolled."""
+          """Rebuild both resolutions for the exact dirty (scope, hour) union."""
           base_url, auth, db = ctx
           by_hour = {}
           for (scope, hour_ns) in scopes_hours:
@@ -6209,24 +6238,17 @@ configs:
                       break
                   selected[hour_ns] = by_hour[hour_ns]
               by_hour = selected
-          # A cold multi-hour batch must not inherit the single-hour HTTP deadline.
-          scan_timeout = min(600, 120 * len(by_hour))
+          start, end = min(by_hour), max(by_hour) + HOUR_NS
           ranges = {"window_start": [], "event_time": []}
           for hour_ns in sorted(by_hour):
               pred = _dirty_scope_predicate(by_hour[hour_ns])
               for column, predicates in ranges.items():
-                  predicates.append("(" + column + " >= " + ns_to_sql_lit(hour_ns)
-                                    + " AND " + column + " < " + ns_to_sql_lit(hour_ns + HOUR_NS)
+                  predicates.append("(" + _time_range(column, hour_ns, hour_ns + HOUR_NS)
                                     + " AND (" + pred + "))")
           target = " OR ".join(ranges["window_start"])
           raw = " OR ".join(ranges["event_time"])
-          request_sql(base_url, auth, db,
-                      "DELETE FROM vehicle_agg WHERE (" + target
-                      + ") AND rollup_version = 2", timeout=120)
-          request_sql(base_url, auth, db, vehicle_agg_sql(raw), timeout=scan_timeout)
-          request_sql(base_url, auth, db,
-                      "DELETE FROM vehicle_agg WHERE (" + target
-                      + ") AND rollup_version IS NULL", timeout=120)
+          _replace_vehicle_rollups(ctx, cfg, start, end, end, raw, target,
+                                   timeout=min(600, 120 * len(by_hour)))
           return set(by_hour)
 
 

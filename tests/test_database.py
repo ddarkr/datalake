@@ -1363,10 +1363,16 @@ def test_coordinator_sst_hull_batch_only_checkpoints_completed_hours():
     gap = now - dt.timedelta(hours=3)
     files = [("sst-" + str(i), gap, gap + dt.timedelta(minutes=1)) for i in range(400)]
     cfg = _vehicle_cfg(paths=dict.fromkeys(agg._VEHICLE_ATTRS, ""))
+
+    def fetch(base, auth, db, stmt, cap, **kwargs):
+        if "FROM information_schema.ssts_manifest" in stmt:
+            return ["file_id", "min_ts", "max_ts"], files
+        return [], []
+
     with patch.object(agg, "_load_pending_dirty", fakes[0]), \
             patch.object(agg, "_read_dirty_generation", fakes[2]), \
             patch.object(agg, "_commit_checkpoint", fakes[3]), \
-            patch.object(agg, "guarded_fetch", return_value=(["file_id", "min_ts", "max_ts"], files)), \
+            patch.object(agg, "guarded_fetch", side_effect=fetch), \
             patch.object(agg, "_request_sql", return_value={"output": [{"affectedrows": 1}]}):
         assert agg.vehicle_history_section(("", "", ""), cfg, now) == 1
         assert [row[1] for row in fakes[4]] == [first]
