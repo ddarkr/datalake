@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check measured backup/RAW/CAN costs against synthetic storage budgets.
+"""Check measured backup/CAN costs against synthetic storage budgets.
 
 GET is client egress; server-side COPY and retained storage are not egress.
 GB prices use 10**9 bytes; GiB workloads use 2**30. Only display is rounded.
@@ -15,12 +15,12 @@ SCHEMA = "storage-cost-measurements/1"
 GIB, GB = 2 ** 30, 10 ** 9
 REQ_OPS = ("lists", "heads", "gets", "puts", "copies", "deletes")
 CASES = ("repeated-identical", "repeated-identical-2", "small-change", "large-change")
-AUXILIARY = ("raw_fresh", "raw_replay", "can_small", "can_big")
+AUXILIARY = ("can_small", "can_big")
 ROLES = ("oldest-retained", "pinned", "newest")
 # Unknown policy fields cannot introduce unreviewed relaxation semantics.
 RULES = {
     "absolute": {
-        "backup_read_ratio_max": "max", "raw_readback_ratio_max": "max",
+        "backup_read_ratio_max": "max",
         "identical_retained_ratio_max": "max", "first_backup_allowance_min": "fixed",
         "first_control_overhead_bytes_max": "max", "first_local_archive_ratio_max": "max",
     },
@@ -32,8 +32,6 @@ RULES = {
         "storage_gib": "min", "backup_runs_per_month": "fixed",
         "backup_case_runs": "schedule", "backup_retention_months": "min",
         "backup_input_objects": "min", "retention_runs_per_month": "min",
-        "raw_gib_per_month": "min", "raw_input_objects_per_month": "min",
-        "raw_retention_months": "min", "raw_replays_per_upload": "min",
         "query_egress_gib": "min", "restore_egress_gib": "min", "other_egress_gib": "min",
         "storage_usd_per_gb_month": "min", "request_usd_per_1000": "prices",
         # Raising a shared billing floor can hide the measured cost delta.
@@ -62,8 +60,8 @@ def num(value):
 
 def validate_policy(policy):
     """Return None or a reason; every cost-bearing field is required."""
-    if not isinstance(policy, dict) or policy.get("$schema") != "storage-cost-budget/1":
-        return "policy schema must be storage-cost-budget/1"
+    if not isinstance(policy, dict) or policy.get("$schema") != "storage-cost-budget/2":
+        return "policy schema must be storage-cost-budget/2"
     if set(policy) != set(RULES) | set(TEXT_FIELDS) | {"$schema"}:
         return "policy missing or unknown top-level fields"
     for key in TEXT_FIELDS:
@@ -98,7 +96,7 @@ def validate_policy(policy):
                     return "policy ratio outside bounds: %s" % key
     if b["cost_increase_usd_max"] <= 0:
         return "cost increase threshold must be positive"
-    for key in ("storage_gib", "backup_retention_months", "raw_gib_per_month", "raw_retention_months"):
+    for key in ("storage_gib", "backup_retention_months"):
         if m[key] <= 0:
             return "policy.monthly.%s must be positive" % key
     if sum(m["backup_case_runs"].values()) != m["backup_runs_per_month"]:
@@ -110,6 +108,18 @@ def load_policy(path):
     """Load a fully validated policy; shared with both CI budget jobs."""
     with open(path, encoding="utf-8") as handle:
         policy = json.load(handle)
+    # Compare pre-transition baselines using only the workloads still measured.
+    if isinstance(policy, dict) and policy.get("$schema") == "storage-cost-budget/1":
+        retired = {
+            "absolute": ("raw_readback_ratio_max",),
+            "monthly": ("raw_gib_per_month", "raw_input_objects_per_month",
+                        "raw_retention_months", "raw_replays_per_upload"),
+        }
+        for section, keys in retired.items():
+            for key in keys:
+                if not isinstance(policy.get(section), dict) or not num(policy[section].pop(key, None)):
+                    raise ValueError("invalid legacy policy field: " + key)
+        policy["$schema"] = "storage-cost-budget/2"
     problem = validate_policy(policy)
     if problem is not None:
         raise ValueError("policy %s: %s" % (path, problem))
@@ -210,19 +220,11 @@ def validate_run(run, where):
         validate_case(case, where + "." + case["case"], True)
     aux = run.get("auxiliary")
     if not isinstance(aux, dict) or set(aux) != set(AUXILIARY):
-        raise ValueError("missing/unknown %s.auxiliary RAW/CAN cases" % where)
+        raise ValueError("missing/unknown %s.auxiliary CAN cases" % where)
     for name, case in aux.items():
         validate_case(case, where + ".auxiliary." + name)
         if case["case"] != name:
             raise ValueError("auxiliary case identity mismatch at %s" % where)
-    for key in ("input_bytes", "input_objects"):
-        if aux["raw_fresh"][key] != aux["raw_replay"][key]:
-            raise ValueError("RAW fresh/replay input mismatch")
-    for name in ("raw_fresh", "raw_replay"):
-        raw = aux[name]
-        require_numbers(raw, ("acknowledged", "triples_seen"), where + ".auxiliary." + name)
-        if raw.get("acknowledged") != 1 or raw.get("triples_seen") != 1 or raw.get("locals_validated") is not True:
-            raise ValueError("missing/failed RAW local integrity oracle at %s" % where)
     if aux["can_big"]["input_bytes"] <= aux["can_small"]["input_bytes"]:
         raise ValueError("CAN big/small input ordering invalid")
     oracle = run.get("oracle")
@@ -274,7 +276,7 @@ def monthly_cost(meas, budget, side="current"):
     """
     run, m = meas[side], budget["monthly"]
     cases = dict(zip(CASES, run["cases"]))
-    dataset, raw_volume = m["storage_gib"] * GIB, m["raw_gib_per_month"] * GIB
+    dataset = m["storage_gib"] * GIB
     schedule = m["backup_case_runs"]
     backup_get = sum(cases[name]["get_bytes"] / cases[name]["live_bytes"] * dataset * count
                      for name, count in schedule.items())
@@ -285,37 +287,31 @@ def monthly_cost(meas, budget, side="current"):
     overhead = sum((cases[name]["new_remote_bytes"] - cases[name]["copy_bytes"])
                    / cases[name]["live_bytes"] * dataset * count for name, count in schedule.items())
     retained = pool + (changes + overhead) * m["backup_retention_months"]
-    aux = run["auxiliary"]
-    fresh, replay = aux["raw_fresh"], aux["raw_replay"]
-    raw_get = (fresh["get_bytes"] + replay["get_bytes"] * m["raw_replays_per_upload"]) / fresh["input_bytes"] * raw_volume
-    raw_retained = fresh["new_remote_bytes"] / fresh["input_bytes"] * raw_volume * m["raw_retention_months"]
     requests = {}
     retention_known = "io" in run["retention_enforced"]
     for op in REQ_OPS:
         requests[op] = sum(cases[name]["io"]["requests"][op] / cases[name]["live_objects"]
                            * m["backup_input_objects"] * count for name, count in schedule.items())
-        raw_requests = (fresh["io"]["requests"][op] + replay["io"]["requests"][op] * m["raw_replays_per_upload"])
-        requests[op] += raw_requests / fresh["input_objects"] * m["raw_input_objects_per_month"]
         if retention_known:
             requests[op] += sum(run[phase]["io"]["requests"][op] for phase in ("retention_dry_run", "retention_enforced")) / first["live_objects"] * m["backup_input_objects"] * m["retention_runs_per_month"]
     assumptions = {name: m[name + "_egress_gib"] * GIB for name in ("query", "restore", "other")}
-    egress = backup_get + raw_get + sum(assumptions.values())
+    egress = backup_get + sum(assumptions.values())
     allowance = m["allowance_storage_gib"] * GIB * m["free_egress_multiplier"]
     overage = max(0, egress - allowance)
-    storage = dataset + retained + raw_retained
+    storage = dataset + retained
     storage_cost = max(m["minimum_monthly_storage_usd"], storage / GB * m["storage_usd_per_gb_month"])
     request_cost = sum(requests[op] / 1000 * m["request_usd_per_1000"][op] for op in REQ_OPS)
     egress_cost = overage / GB * m["egress_usd_per_gb"]
-    return {"backup_get_bytes": backup_get, "raw_get_bytes": raw_get,
+    return {"backup_get_bytes": backup_get,
             "assumed_egress_bytes": assumptions, "storage_byte_months": storage,
-            "retained_byte_months": retained + raw_retained, "storage_gb": storage / GB,
+            "retained_byte_months": retained, "storage_gb": storage / GB,
             "egress_bytes": egress, "egress_gib": egress / GIB, "egress_gb": egress / GB,
             "allowance_gb": allowance / GB, "overage_gb": overage / GB,
             "requests": requests, "storage_cost_usd": storage_cost,
             "request_cost_usd": request_cost, "overage_cost_usd": egress_cost,
             "cost_usd": storage_cost + request_cost + egress_cost,
             "retention_request_coverage": "measured" if retention_known else "unavailable in baseline; excluded, NOT measured zero",
-            "coverage": "scoped estimate: synthetic backup+RAW workload; CAN checked separately; "
+            "coverage": "scoped estimate: synthetic backup workload; CAN checked separately; "
                         "query/restore/other are explicit assumptions, not whole-account telemetry"}
 
 
@@ -379,12 +375,8 @@ def check_measurements(meas, budget, base=None):
         if first["new_remote_bytes"] > allowance or first["copy_bytes"] != first["live_bytes"]:
             failures.append("first backup requires one full copy plus bounded explicit overhead")
         for name, case in current["auxiliary"].items():
-            gate = a["raw_readback_ratio_max"] if name.startswith("raw_") else a["backup_read_ratio_max"]
-            if case["get_bytes"] / case["input_bytes"] > gate:
+            if case["get_bytes"] / case["input_bytes"] > a["backup_read_ratio_max"]:
                 failures.append("%s read ratio exceeds gate" % name)
-        replay = current["auxiliary"]["raw_replay"]
-        if replay["put_bytes"] != 0 or replay["new_remote_bytes"] != 0:
-            failures.append("RAW replay must PUT and retain zero bytes")
         monthly = monthly_cost(meas, budget)
         if not all(num(v) for v in monthly.values() if isinstance(v, (int, float))):
             raise ValueError("monthly projection must remain finite")

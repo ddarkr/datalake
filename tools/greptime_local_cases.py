@@ -9,7 +9,7 @@ REQUIRED_CASES = frozenset({
     "eviction_recovery_race", "quota_repair", "filesystem_full_repair",
     "parquet_format", "primary_key_format", "puffin_rebuild", "async_index_rebuild",
     "whole_ttl", "mixed_ttl", "engine_gc", "physical_bounds", "cold_user_query", "remote_only_restore",
-    "all_summary_families", "unclean_wal_replay", "automatic_compaction",
+    "ai_and_log_summaries", "unclean_wal_replay", "automatic_compaction",
 })
 
 

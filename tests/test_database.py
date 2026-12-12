@@ -2,14 +2,12 @@
 
 Framework-free: plain asserts + stdlib fake HTTP server. Run with:
   python3 -m tests.test_database
-Covers (all behavioral, via payload round-trip through the fake server):
+Includes:
   SQL error -> SqlError; malformed response shapes -> SqlError;
+  non-destructive schema initialization for AI, OTel and CAN;
   per-call billing excludes rollup ops and cumulative parents;
-  conversation->session / service_name->client fallbacks; mixed cost
-  sources labeled "mixed"; window floor + sealed exclusion; same-timestamp
-  last-row-wins per (vehicle, source, epoch) with no cross-source mixing;
-  charge needs a real charging/power/energy signal (SOC rise alone never
-  opens a session); home scheduler env actually reaches the home SQL builder.
+  conversation->session / service_name->client fallbacks; mixed cost sources
+  labeled "mixed"; retention boundaries; atomic aggregate status updates.
 """
 
 import http.server
@@ -21,8 +19,7 @@ import urllib.parse
 from unittest.mock import patch
 
 from scripts.analytics import aggregate as agg
-
-
+from scripts.database import db_init
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -107,6 +104,46 @@ def test_sql_error_raises():
     finally:
         Handler.mode = "ok"
         srv.shutdown()
+
+
+def test_schema_init_only_manages_retained_tables():
+    retained_tables = {
+        "opentelemetry_traces", "opentelemetry_logs",
+        "ai_session_summary", "ai_activity_daily", "ai_daily_summary",
+        "ai_tool_daily", "ai_log_daily", "ai_aggregate_state",
+        "vehicle_signal", "vehicle_signal_dirty", "raw_retention_watermark",
+    }
+    env = {
+        "GREPTIME_DB": "db", "GREPTIME_USER": "user",
+        "GREPTIME_PASSWORD": "fixture", "OTEL_TTL": "7d", "DB_INIT_WAIT_S": "2",
+    }
+    with serve() as srv:
+        try:
+            Handler.seen.clear()
+            env["GREPTIME_HTTP_URL"] = "http://127.0.0.1:%d" % srv.server_port
+            with patch.dict(os.environ, env, clear=True):
+                db_init.main()
+            created, described = set(), set()
+            for stmt in Handler.seen:
+                if stmt.startswith(('CREATE TABLE IF NOT EXISTS "', 'ALTER TABLE "', 'DESCRIBE "')):
+                    table = stmt.split('"', 2)[1]
+                    assert table in retained_tables, stmt
+                    if stmt.startswith("CREATE"):
+                        created.add(table)
+                    elif stmt.startswith("DESCRIBE"):
+                        described.add(table)
+                else:
+                    assert stmt in ("SELECT 1", 'CREATE DATABASE IF NOT EXISTS "db"'), stmt
+                assert not any(operation in stmt for operation in (
+                    "DROP ", "TRUNCATE ", "DELETE ", "RENAME ",
+                )), stmt
+            assert created == described == retained_tables
+            for table in retained_tables:
+                ttl = "7d" if table.startswith("opentelemetry_") else "0s"
+                assert 'ALTER TABLE "%s" SET \'ttl\'=\'%s\'' % (table, ttl) in Handler.seen
+        finally:
+            Handler.seen.clear()
+            srv.shutdown()
 
 
 def span_row(ts, trace, span, parent, op, session, conv, client, service,
@@ -346,57 +383,6 @@ def test_ns_timestamp_typed_conversion():
 
 
 
-def test_window_floor_and_sealed_exclusion():
-    import datetime as dt
-    assert agg.floor_minute(dt.datetime(2026, 9, 21, 10, 7, 42)) == \
-        dt.datetime(2026, 9, 21, 10, 7, 0)
-    assert agg.floor_hour(dt.datetime(2026, 9, 21, 10, 7, 42)) == \
-        dt.datetime(2026, 9, 21, 10, 0, 0)
-
-
-def test_epoch_source_separation_and_same_timestamp_policy():
-    import datetime as dt
-    base = dt.datetime(2026, 9, 21, 10, 0, 0)
-    cols = ["event_time", "vehicle", "path", "source", "decode_epoch",
-            "value_num", "value_bool", "unit"]
-    r = lambda ts, v, src, ep, p="Vehicle.Speed", b=None, u=None: [
-        ts.strftime("%Y-%m-%d %H:%M:%S"), v, p, src, ep, 30.0, b, u]
-    rows = [r(base, "v", "can", "e1"), r(base, "v", "can", "e1"),
-            r(base, "v", "can", "e2"), r(base, "v", "fleet", "e1")]
-    groups = agg.group_vehicle_rows(
-        cols, rows, {"speed": "Vehicle.Speed"})
-    assert len(groups) == 3, groups  # epoch/source never merged
-    assert len(groups[("v", "can", "e1")]["speed"]) == 1  # last row wins
-
-
-def test_soc_rise_alone_never_charges():
-    import datetime as dt
-    base = dt.datetime(2026, 9, 21, 10, 0, 0)
-    pts = [(base + dt.timedelta(minutes=m), 60.0 + m * 0.5, None, None, None, 0.0)
-           for m in range(10)]
-    assert agg.segment_charges(pts) == []  # no charging/power/energy signal
-    pts2 = [(base + dt.timedelta(minutes=m), 60.0 + m * 0.5, None, True if m > 2 else None,
-             None, 0.0) for m in range(10)]
-    got = agg.segment_charges(pts2)
-    assert len(got) == 1 and got[0]["avg_power_kw"] is None
-    assert got[0]["energy_added_kwh"] is None
-
-
-def test_trip_segmentation_gap():
-    import datetime as dt
-    base = dt.datetime(2026, 9, 21, 10, 0, 0)
-    pts = [(base + dt.timedelta(minutes=m),
-            30.0 if m < 5 or m > 20 else None,  # 16-min stop splits trips
-            80.0 - m * 0.1) for m in range(30)]
-    trips = agg.segment_trips(pts)
-    assert len(trips) == 2, trips
-    assert trips[0]["start_soc"] is not None
-
-
-
-
-
-
 def test_native_resource_and_incomplete_metadata():
     import json as _json
     cols = ["timestamp", "resource_attributes", "log_attributes"]
@@ -537,12 +523,7 @@ def _reset_table_fixtures():
 def _ai_cfg(**over):
     cfg = {"base_url": "", "db": "db", "user": "u", "password": "p",
            "lookback_h": 30, "interval_s": 1, "max_rows": 1000,
-           "otel_ttl": "", "vehicle": "",
-           "ai_full_rebuild": True,
-           "paths": {"speed": "", "soc": "", "energy": "",
-                     "power": "", "charging": ""},
-           "home": {"table": "", "time_col": "ts", "entity_col": "",
-                    "value_col": "value"}}
+           "otel_ttl": "", "ai_full_rebuild": True}
     cfg.update(over)
     return cfg
 
@@ -699,9 +680,9 @@ def test_retention_boundary_never_moves_backwards():
         now = dt.datetime(2026, 9, 21, 10)
         Handler.retention_rows = [[previous.isoformat()]]
         ctx = ("http://127.0.0.1:%d" % srv.server_port, "YXV0aA==", "db")
-        assert agg.retention_boundary(ctx, "raw_home", "90d", now) == previous
-        assert agg.retention_boundary(ctx, "raw_home", "0s", now) == previous
-        assert agg.retention_boundary(ctx, "raw_home", "12h", now) == \
+        assert agg.retention_boundary(ctx, "otel", "90d", now) == previous
+        assert agg.retention_boundary(ctx, "otel", "0s", now) == previous
+        assert agg.retention_boundary(ctx, "otel", "12h", now) == \
             now - dt.timedelta(hours=12)
     finally:
         Handler.retention_rows = [[None]]
@@ -1146,10 +1127,10 @@ def test_operational_status_failure_recovery_and_atomic_replace():
             real_replace(source, target)
 
         def success(ctx, cfg, progress):
-            progress("vehicle")
+            progress("ai")
             current = agg.read_status(path)
-            assert current["running"] == 1 and current["section"] == "vehicle"
-            return {"vehicle": 2}, [], {"vehicle": 0.1}
+            assert current["running"] == 1 and current["section"] == "ai"
+            return {"ai": 2}, [], {"ai": 0.1}
 
         with patch.object(agg.time, "time", return_value=100), \
                 patch.object(agg.os, "replace", replace), \
@@ -1159,7 +1140,7 @@ def test_operational_status_failure_recovery_and_atomic_replace():
         assert good["success"] == 1 and good["running"] == 0
         last_success = good["last_success_timestamp_seconds"]
         with patch.object(agg.time, "time", return_value=200), \
-                patch.object(agg, "run_all", lambda *args: ({}, ["vehicle"], {})):
+                patch.object(agg, "run_all", lambda *args: ({}, ["ai"], {})):
             agg.run_pass(("", "", ""), {"interval_s": 300}, path)
         failed = agg.read_status(path)
         assert failed["success"] == 0 and failed["running"] == 0
@@ -1187,210 +1168,16 @@ def test_operational_status_failure_recovery_and_atomic_replace():
         assert not list(Path(directory).glob(".aggregate-status-*"))
 
 
-def _vehicle_cfg(**over):
-    cfg = {"base_url": "", "db": "db", "user": "u", "password": "p",
-           "lookback_h": 30, "interval_s": 300, "max_rows": 200000,
-           "vehicle": "", "trip_gap_min": 10, "trip_min_speed_kph": 1.0,
-           "charge_gap_min": 30, "signal_max_age_s": 300,
-           "battery_config": "/nonexistent",
-           "paths": {"speed": "Vehicle.Speed", "soc": "",
-                     "drive_energy": "", "charge_energy": "",
-                     "power": "", "charging": ""}}
-    cfg.update(over)
-    return cfg
-
-
-def _fake_db(dirty_rows=(), checkpoint_rows=(), generations=None):
-    committed = []
-    def dirty(ctx, cfg, seal):
-        applied = {(r[0], r[1]): r[2] for r in checkpoint_rows}
-        pending = {(s, h): g for s, h, g in dirty_rows
-                   if h < seal and applied.get((s, h)) != g}
-        return dict(sorted(pending.items())[:agg.DIRTY_MAX_WINDOWS])
-    def read(ctx, scope, hour):
-        return (generations or {}).get((scope, hour))
-    def commit(ctx, scope, hour, gen, rev, now):
-        committed.append((scope, hour, gen, rev, ""))
-    return dirty, checkpoint_rows, read, commit, committed
-
-
-def _patch_coordinator(monkey, fakes, fail_at=None):
-    dirty, checkpoints, read, commit, committed = fakes
-    calls = {"rollup": [], "trip": []}
-    def work(name):
-        def apply(ctx, cfg, pending):
-            calls[name].append(pending)
-            if fail_at == name:
-                raise agg.SqlError("work failed")
-            return {hour for _, hour in pending}
-        return apply
-    for name, fn in (("_load_pending_dirty", dirty),
-                     ("_read_dirty_generation", read), ("_commit_checkpoint", commit),
-                     ("_rollup_hour_windows", work("rollup")),
-                     ("_trip_charge_scope_windows", work("trip"))):
-        p = patch.object(agg, name, fn)
-        monkey.append(p)
-        p.start()
-    return calls, committed
-
-
-def _unpatch(monkey):
-    for p in reversed(monkey):
-        p.stop()
-    del monkey[:]
-
-
-def test_coordinator_notified_generation_only():
-    now = __import__("datetime").datetime(2026, 9, 20, 12)
-    hour = agg.dt_to_ns(now) - 150 * agg.HOUR_NS
-    scope = ("v", "can", "e")
-    key = (scope, hour)
-    for stored, generation, expected in (
-            ([], "new", 1),
-            ([(scope, hour, "new", "old-code-sha", "old-fingerprint")], "new", 0),
-            ([(scope, hour, "old", "old-code-sha", "")], "new", 1)):
-        monkey = []
-        try:
-            _, committed = _patch_coordinator(monkey, _fake_db(
-                [(scope, hour, generation)], stored, {key: generation}))
-            with patch.object(agg, "battery_section", side_effect=AssertionError("automatic CAN battery")):
-                assert agg.vehicle_history_section(("", "", ""), _vehicle_cfg(), now) == expected
-            assert len(committed) == expected
-            if expected:
-                assert committed[0][:3] == (scope, hour, generation)
-        finally:
-            _unpatch(monkey)
-
-
-def test_coordinator_unnotified_raw_is_not_discovered():
-    now = __import__("datetime").datetime(2026, 9, 20, 12)
-    scope = ("v", "can", "e")
-    raw_reads = []
-    def sql(base, auth, db, stmt, **kwargs):
-        if "FROM vehicle_signal " in stmt:
-            raw_reads.append(stmt)
-            return _records(["vehicle", "source", "decode_epoch"], [list(scope)])
-        return _records(["vehicle", "source", "decode_epoch"], [])
-    with patch.object(agg, "request_sql", side_effect=sql):
-        assert agg.vehicle_history_section(("", "", ""), _vehicle_cfg(), now) == 0
-        assert not raw_reads
-
-
-def test_coordinator_midpass_generation_change_and_failure_do_not_checkpoint():
-    now = __import__("datetime").datetime(2026, 9, 20, 12)
-    hour = agg.dt_to_ns(now) - agg.HOUR_NS
-    scope = ("v", "can", "e")
-    key = (scope, hour)
-    generations = {key: "gen1"}
-    monkey = []
-    try:
-        _, committed = _patch_coordinator(monkey, _fake_db(
-            [(scope, hour, "gen1")], generations=generations))
-        def arriving(ctx, cfg, pending):
-            generations[key] = "gen2"
-        with patch.object(agg, "_trip_charge_scope_windows", arriving):
-            assert agg.vehicle_history_section(("", "", ""), _vehicle_cfg(), now) == 0
-        assert committed == []
-        _unpatch(monkey)
-        generations[key] = "gen1"
-        _, committed = _patch_coordinator(monkey, _fake_db(
-            [(scope, hour, "gen1")], generations=generations), fail_at="trip")
-        try:
-            agg.vehicle_history_section(("", "", ""), _vehicle_cfg(), now)
-        except agg.SqlError:
-            pass
-        else:
-            raise AssertionError("work failure must propagate")
-        assert committed == []
-    finally:
-        _unpatch(monkey)
-
-
-def test_coordinator_late_ingest_uses_event_time_window():
-    hour = (1789977727964984000 // agg.HOUR_NS) * agg.HOUR_NS
-    assert agg.floor_hour_ns(1789977727964984000) == hour
-    assert agg.floor_hour_ns(hour + agg.HOUR_NS - 1) == hour
-    lit = agg.ns_to_sql_lit(hour)
-    assert lit.startswith("'2026-") and lit.endswith("'"), lit
-
-
-def test_coordinator_earlier_unit_survives_later_failure_and_retry():
-    now = __import__("datetime").datetime(2026, 9, 20, 12)
-    seal = agg.floor_hour_ns(agg.dt_to_ns(now))
-    scope = ("v", "can", "epoch")
-    hours = [seal - 100 * agg.HOUR_NS, seal - agg.HOUR_NS]
-    dirty = [(scope, h, "gen") for h in hours]
-    generations = {(scope, h): "gen" for h in hours}
-    monkey = []
-    try:
-        fakes = _fake_db(dirty_rows=dirty, generations=generations)
-        _patch_coordinator(monkey, fakes)
-
-        def trip(ctx, cfg, pending):
-            if (scope, hours[1]) in pending:
-                raise agg.SqlError("later unit fails")
-
-        with patch.object(agg, "_trip_charge_scope_windows", trip):
-            try:
-                agg.vehicle_history_section(("", "", ""), _vehicle_cfg(), now=now)
-            except agg.SqlError:
-                pass
-            else:
-                raise AssertionError("later failure must propagate")
-        assert [row[1] for row in fakes[4]] == [hours[0]]
-        saved = list(fakes[4])
-        _unpatch(monkey)
-        fakes = _fake_db(dirty_rows=dirty, checkpoint_rows=saved,
-                         generations=generations)
-        _, committed = _patch_coordinator(monkey, fakes)
-        assert agg.vehicle_history_section(("", "", ""), _vehicle_cfg(), now=now) == 1
-        assert [row[1] for row in committed] == [hours[1]]
-        assert sorted(row[1] for row in saved + committed) == hours
-    finally:
-        _unpatch(monkey)
-
-
-
-def test_coordinator_sst_hull_batch_only_checkpoints_completed_hours():
-    import datetime as dt
-    now = dt.datetime(2026, 9, 20, 12)
-    first = agg.dt_to_ns(now - dt.timedelta(hours=4))
-    last = agg.dt_to_ns(now - dt.timedelta(hours=1))
-    scope = ("v", "can", "epoch")
-    dirty = [(scope, hour, "gen") for hour in (first, last)]
-    saved = []
-    fakes = _fake_db(dirty, saved, {(scope, hour): "gen" for hour in (first, last)})
-    gap = now - dt.timedelta(hours=3)
-    files = [("sst-" + str(i), gap, gap + dt.timedelta(minutes=1)) for i in range(400)]
-    cfg = _vehicle_cfg(paths=dict.fromkeys(agg._VEHICLE_ATTRS, ""))
-
-    def fetch(base, auth, db, stmt, cap, **kwargs):
-        if "FROM information_schema.ssts_manifest" in stmt:
-            return ["file_id", "min_ts", "max_ts"], files
-        return [], []
-
-    with patch.object(agg, "_load_pending_dirty", fakes[0]), \
-            patch.object(agg, "_read_dirty_generation", fakes[2]), \
-            patch.object(agg, "_commit_checkpoint", fakes[3]), \
-            patch.object(agg, "guarded_fetch", side_effect=fetch), \
-            patch.object(agg, "_request_sql", return_value={"output": [{"affectedrows": 1}]}):
-        assert agg.vehicle_history_section(("", "", ""), cfg, now) == 1
-        assert [row[1] for row in fakes[4]] == [first]
-        saved.extend(fakes[4])
-        assert agg.vehicle_history_section(("", "", ""), cfg, now) == 1
-        assert [row[1] for row in fakes[4]] == [first, last]
-
-
 def test_sql_diagnostics_never_emit_scope_literals_or_errors():
     import contextlib
     import io
-    vehicle = "2025-01-02 03:04:05.000000006"
-    stmt = ("SELECT * FROM vehicle_signal WHERE vehicle='" + vehicle + "'"
-            " AND source='2025-02-03 04:05:06'"
-            " AND config='event_time >= ''2025-03-04 05:06:07'''"
-            " /* event_time >= '2025-04-05 06:07:08' */"
-            " AND event_time >= '2026-09-20 01:00:00.000000001'"
-            " AND event_time < '2026-09-20 02:00:00.000000001'")
+    trace_id = "2025-01-02 03:04:05.000000006"
+    stmt = ("SELECT * FROM opentelemetry_traces WHERE trace_id='" + trace_id + "'"
+            " AND service_name='2025-02-03 04:05:06'"
+            " AND span_name='timestamp >= ''2025-03-04 05:06:07'''"
+            " /* timestamp >= '2025-04-05 06:07:08' */"
+            " AND timestamp >= '2026-09-20 01:00:00.000000001'"
+            " AND timestamp < '2026-09-20 02:00:00.000000001'")
     output = io.StringIO()
     with contextlib.redirect_stderr(output), \
             patch.object(agg.time, "monotonic", side_effect=[0, 0.2]), \
@@ -1404,18 +1191,18 @@ def test_sql_diagnostics_never_emit_scope_literals_or_errors():
             raise AssertionError("SQL failure must propagate")
     diagnostic = output.getvalue()
     assert "secret" not in diagnostic and "SELECT *" not in diagnostic
-    assert "status=failed" in diagnostic and "table=vehicle_signal" in diagnostic
+    assert "status=failed" in diagnostic and "table=opentelemetry_traces" in diagnostic
     assert "operation=SELECT" in diagnostic and "fingerprint=" in diagnostic
     assert "elapsed_seconds=0.200" in diagnostic
     assert "range=2026-09-20T01:00:00.000000001Z,2026-09-20T02:00:00.000000001Z " in diagnostic
-    assert "2025-" not in diagnostic and vehicle not in diagnostic
+    assert "2025-" not in diagnostic and trace_id not in diagnostic
     output = io.StringIO()
     with contextlib.redirect_stderr(output), \
             patch.object(agg.time, "monotonic", side_effect=[0, 2]), \
             patch.object(agg, "_request_sql", return_value={}):
         agg.request_sql("secret-url", "secret-auth", "secret-db",
-                        "INSERT INTO vehicle_signal (vehicle, event_time) VALUES "
-                        "('" + vehicle + "', '2026-09-20 01:00:00.000000001')")
+                        "INSERT INTO opentelemetry_traces (trace_id, timestamp) VALUES "
+                        "('" + trace_id + "', '2026-09-20 01:00:00.000000001')")
     diagnostic = output.getvalue()
     assert "operation=INSERT" in diagnostic and "range= elapsed_seconds=" in diagnostic
     assert "2025-" not in diagnostic and "2026-" not in diagnostic
@@ -1426,142 +1213,6 @@ def test_sql_diagnostics_never_emit_scope_literals_or_errors():
             patch.object(agg, "_request_sql", return_value={}):
         agg.request_sql("", "", "", stmt)
     assert output.getvalue() == ""
-
-
-def test_late_unflushed_trip_and_charge_preserve_full_heads():
-    import datetime as dt
-    import re
-    cols = ["event_time", "vehicle", "path", "source", "decode_epoch",
-            "value_num", "value_bool", "unit"]
-    scope = ("car", "fleet", "epoch")
-    start = dt.datetime(2026, 9, 21, 8)
-    window = (agg.dt_to_ns(start + dt.timedelta(hours=2)),
-              agg.dt_to_ns(start + dt.timedelta(hours=3)))
-    for kind in ("trip", "charge"):
-        rows, writes = [], []
-        for minute in range(0, 176, 5):
-            stamp = agg.dt_to_ns(start + dt.timedelta(minutes=minute))
-            values = ([("speed", 60, "km/h"), ("drive_energy", 100 + minute / 5, "kWh")]
-                      if kind == "trip" else
-                      [("power", 12, "kW"), ("charge_energy", 100 + minute / 5, "kWh")])
-            for path, value, unit in values:
-                rows.append([stamp, scope[0], path, *scope[1:], value, None, unit])
-        def sql(_url, _auth, _db, stmt, **kwargs):
-            if "information_schema.ssts_manifest" in stmt:
-                # Existing SSTs begin after the newly arrived unflushed data.
-                return _records(["MIN(min_ts)"], [[window[0]]])
-            lo, hi = [agg.parse_ts_ns(value) for value in re.findall(
-                r"event_time\s*(?:>=|<)\s*'([^']+)'", stmt)]
-            limit = int(stmt.rsplit(" LIMIT ", 1)[1])
-            return _records(cols, [r for r in rows if lo <= r[0] < hi][:limit])
-        cfg = _vehicle_cfg(lookback_h=1, paths={p: p for p in
-                           ("speed", "drive_energy", "power", "charge_energy")})
-        with patch.object(agg, "_load_anchors", return_value={}), \
-                patch.object(agg, "request_sql", side_effect=sql), \
-                patch.object(agg, "insert_rows",
-                             side_effect=lambda *args: writes.append(args[3:])):
-            assert agg.trip_section(("", "", ""), cfg, window=window, scope=scope) == 1
-        table, columns, stored = writes[0]
-        row = dict(zip(columns, stored[0]))
-        assert row["started_at"] == agg.ns_to_sql_lit(agg.dt_to_ns(start))
-        assert row["duration_s"] == agg.num_lit(175 * 60)
-        if kind == "trip":
-            assert table == "trip_summary"
-            assert row["distance_km"] == agg.num_lit(175)
-            assert row["energy_kwh"] == agg.num_lit(35)
-        else:
-            assert table == "charge_session"
-            assert row["energy_added_kwh"] == agg.num_lit(35)
-
-
-def test_trip_hour_chunks_preserve_context_and_refuse_total_cap():
-    import datetime as dt
-    import re
-    cols = ["event_time", "vehicle", "path", "source", "decode_epoch",
-            "value_num", "value_bool", "unit"]
-    scope = ("car", "can", "epoch")
-    paths = {name: name for name in
-             ("speed", "soc", "drive_energy", "charge_energy", "power", "charging")}
-    def stamp(h, m, ns=0):
-        return agg.dt_to_ns(dt.datetime(2026, 9, 21, h, m)) + ns
-    rows = []
-    def add(t, path, value, unit=""):
-        rows.append([t, *scope[:1], path, *scope[1:],
-                     None if path == "charging" else value,
-                     bool(value) if path == "charging" else None, unit])
-    add(stamp(10, 54), "soc", 80)
-    add(stamp(10, 54), "drive_energy", 100, "kWh")
-    for h, m in ((10, 55), (10, 59), (11, 0), (11, 5)):
-        add(stamp(h, m), "speed", 30, "km/h")
-    add(stamp(11, 5), "drive_energy", 101, "kWh")
-    add(stamp(11, 6), "speed", 0, "km/h")
-    for m, energy in ((24, 10), (25, 11), (26, 12)):
-        add(stamp(11, m, 1), "power", 7, "kW")
-        add(stamp(11, m, 1), "charge_energy", energy, "kWh")
-        add(stamp(11, m, 1), "soc", 80 + m - 24)
-    add(stamp(11, 25), "charging", 1)
-    add(stamp(11, 27), "charging", 0)
-    rows.sort(key=lambda row: row[0])
-    window = (stamp(11, 0), stamp(12, 0))
-    cfg = _vehicle_cfg(paths=paths, max_rows=len(rows))
-    def run(chunk_width, cap):
-        fetched, bounds, writes = [], [], []
-        def sql(_url, _auth, _db, stmt, **kwargs):
-            lo, hi = [agg.parse_ts_ns(value) for value in re.findall(
-                r"event_time\s*(?:>=|<)\s*'([^']+)'", stmt)]
-            bounds.append((lo, hi))
-            limit = int(stmt.rsplit(" LIMIT ", 1)[1])
-            selected = [r for r in rows if lo <= r[0] < hi][:limit]
-            fetched.extend(selected)
-            return _records(cols, selected)
-        with patch.object(agg, "HOUR_NS", chunk_width), \
-                patch.object(agg, "_load_anchors", return_value={}), \
-                patch.object(agg, "request_sql", side_effect=sql), \
-                patch.object(agg, "insert_rows",
-                             side_effect=lambda *args: writes.append(args[3:])):
-            try:
-                result = agg._trip_window(("", "", ""), dict(cfg, max_rows=cap),
-                                          None, window=window, scope=scope)
-            except agg.SqlError:
-                assert cap < len(rows) and not writes
-                return None
-        assert fetched == rows
-        return result, writes, bounds
-    oracle = run(24 * agg.HOUR_NS, len(rows))
-    chunked = run(agg.HOUR_NS, len(rows))
-    assert chunked[:2] == oracle[:2]
-    assert chunked[0] == (2, None), chunked[0]
-    trip = next(w[2][0] for w in chunked[1] if w[0] == "trip_summary")
-    charge = next(w[2][0] for w in chunked[1] if w[0] == "charge_session")
-    assert trip[0] == agg.ns_to_sql_lit(stamp(10, 55))
-    assert trip[8] == agg.num_lit(1) and trip[10] == agg.num_lit(80)
-    assert charge[0] == agg.ns_to_sql_lit(stamp(11, 24, 1))
-    assert charge[7] == agg.num_lit(2)
-    assert {w[0] for w in chunked[1]} == {"trip_summary", "charge_session"}
-    assert len(chunked[2]) > 1
-    assert all(hi - lo <= agg.HOUR_NS for lo, hi in chunked[2])
-    assert all(a[1] == b[0] for a, b in zip(chunked[2], chunked[2][1:]))
-    assert run(agg.HOUR_NS, len(rows) - 1) is None
-
-
-def test_plan_batches_keep_old_anchors_when_later_insert_fails():
-    statements = []
-    def sql(_base, _auth, _db, statement, **kwargs):
-        statements.append(statement)
-        if statement.startswith("INSERT") and len(statements) == 2:
-            raise agg.SqlError("second batch")
-    segments = [{"_pk": str(i)} for i in range(501)]
-    with patch.object(agg, "request_sql", side_effect=sql):
-        try:
-            agg._apply_plans("", "", "", "trip_summary", "trip_id", ["trip_id"],
-                             ("v", "can", "e"), segments, ["old"],
-                             lambda segment: [agg.str_lit(segment["_pk"])])
-        except agg.SqlError:
-            pass
-        else:
-            raise AssertionError("insert failure must propagate")
-    assert len(statements) == 2 and all(s.startswith("INSERT") for s in statements)
-
 
 
 def test_log_group_counts_enforce_raw_cap_before_writes():
@@ -1581,12 +1232,8 @@ def test_log_group_counts_enforce_raw_cap_before_writes():
 
 
 if __name__ == "__main__":
+    test_schema_init_only_manages_retained_tables()
     test_log_group_counts_enforce_raw_cap_before_writes()
-    test_plan_batches_keep_old_anchors_when_later_insert_fails()
-    test_late_unflushed_trip_and_charge_preserve_full_heads()
-    test_trip_hour_chunks_preserve_context_and_refuse_total_cap()
-    test_coordinator_earlier_unit_survives_later_failure_and_retry()
-    test_coordinator_sst_hull_batch_only_checkpoints_completed_hours()
     test_sql_diagnostics_never_emit_scope_literals_or_errors()
     test_sql_error_raises()
     test_per_call_billing_excludes_rollups_and_cumulative_parents()
@@ -1602,10 +1249,6 @@ if __name__ == "__main__":
     test_cost_only_missing_duration_still_money_without_call()
     test_native_cost_kept_separate_from_estimated()
     test_ns_timestamp_typed_conversion()
-    test_window_floor_and_sealed_exclusion()
-    test_epoch_source_separation_and_same_timestamp_policy()
-    test_soc_rise_alone_never_charges()
-    test_trip_segmentation_gap()
     test_same_session_id_across_clients_stays_separate()
     test_native_codex_custom_service_folds_into_canonical_span()
     test_arbitrary_span_service_never_becomes_client()
@@ -1622,7 +1265,3 @@ if __name__ == "__main__":
     test_price_loader_caches_refresh_failure_and_rejects_bad_payload()
     test_session_batch_replacement_isolation_and_failure_keeps_anchor()
     test_operational_status_failure_recovery_and_atomic_replace()
-    test_coordinator_notified_generation_only()
-    test_coordinator_unnotified_raw_is_not_discovered()
-    test_coordinator_midpass_generation_change_and_failure_do_not_checkpoint()
-    test_coordinator_late_ingest_uses_event_time_window()

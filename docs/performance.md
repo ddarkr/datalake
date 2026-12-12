@@ -28,12 +28,11 @@ Docker, GreptimeDB 서버는 사용하지 않습니다.
 ## 측정과 정답 검사
 
 두 checkout을 같은 Ubuntu 24.04 job에서 base → candidate 순서로 실행합니다.
-Python은 `3.12.14`, 직접 설치하는 dependency는 다음 세 가지로 제한합니다.
+Python은 `3.12.14`를 사용하며, 직접 의존성은 다음과 같습니다.
 
 ```text
 cantools==40.7.1
 opentelemetry-proto==1.38.0
-PyYAML==6.0.2
 ```
 
 전이 dependency도 [`tools/benchmark-requirements.txt`](../tools/benchmark-requirements.txt)에
@@ -43,7 +42,7 @@ revision은 같은 설치 환경을 공유하지만, 서로 다른 날짜의 run
 candidate의 `tools/benchmark.py`와 합성 fixture 구현을 **두 revision에 동일하게**
 사용합니다. application import만 `--repo`의 checkout에서 읽습니다. 따라서 base에
 benchmark 도구가 아직 없어도 비교할 수 있습니다. 두 checkout의 기존 CAN receiver,
-CAN decoder, OTLP wire, Fleet, VSS, activity 회귀를 먼저 실행합니다. 새 harness의
+CAN decoder, OTLP wire, activity 회귀를 먼저 실행합니다. 새 harness의
 `tests.test_benchmark`와 `tests.test_bench_workloads`는 candidate에서 실행합니다. workload 자체의
 assertion과 각 sample의 golden 결과 digest도 검사합니다. 성공한 회귀만으로 실제
 서비스 전체 경로가 검증됐다고 해석하지 마세요.
@@ -52,7 +51,7 @@ assertion과 각 sample의 golden 결과 digest도 검사합니다. 성공한 �
 3개 sample의 median을 보고합니다. fixture 준비와 import, dependency 설치는 timed
 operation 밖입니다. operation의 correctness 검사 시간은 측정에 포함됩니다.
 `quick`은 작은 fixture, `large`는 더 큰 fixture, `soak`은 반복 sample입니다.
-`fault`는 통제된 SQLite reopen, 중복·순서 변경 replay와 로컬 ACK 삭제 모사입니다.
+`fault`는 통제된 SQLite reopen과 중복·순서 변경 replay를 사용합니다.
 SIGKILL, 전원 손실, downstream outage, 실제 network ACK나 저장장치 오류를 재현하지 않습니다.
 
 CAN fault는 첫 decode의 행 예산만 1로 제한해 chunk 내부에서 멈추고, 영속
@@ -70,7 +69,7 @@ CAN fault는 첫 decode의 행 예산만 1로 제한해 chunk 내부에서 멈�
 | `peak_rss_bytes` | process 수명 전체의 peak RSS. import와 fixture 준비 포함; timed operation만의 peak가 아님 |
 | `setup_peak_rss_bytes` | operation 직전의 RSS high-water mark. idle RSS나 현재 RSS가 아님 |
 | `disk_before_bytes`, `disk_after_bytes` | 임시 fixture 디렉터리의 파일 논리 크기 합계. 존재하는 SQLite WAL 포함 |
-| `disk_pending_bytes` | SQLite 연결 종료·모사 ACK 삭제 전의 pending DB/WAL 논리 크기. 연속 감시 peak가 아니며 AI workload는 0 |
+| `disk_pending_bytes` | CAN의 pending DB/WAL 논리 크기. 연속 감시 peak가 아니며 AI workload는 0 |
 | `disk_growth_bytes` | operation 전후 논리 크기 차이. 물리 할당량, peak disk, I/O bytes, container image 크기가 아님 |
 
 RSS는 Linux의 KiB 반환값을 bytes로 바꾸며 macOS에서는 반환 bytes를 그대로 씁니다.
@@ -84,8 +83,6 @@ harness와 fixture 소스의 SHA-256, workload별 golden digest, raw sample과 m
 ### 합성 workload 범위
 
 - `can`: 생성한 DBC와 dense CAN chunk를 decode하고 SQLite archive/outbox의 값·event ID·cursor·중복 제거를 검증
-- `fleet`: 합성 Fleet frame의 nanosecond와 값을 SQLite outbox에 보존하고 replay 중복을 검증
-- `vss`: 합성 VSS 값의 숫자·false·빈 문자열·Unicode 구분과 영속 outbox 중복 제거를 검증
 - `ai`: 합성 span replay를 dedupe하고 session/daily 합계와 미보고·0 token, 미산정 cost의 NULL을 검증
 
 profile별 고유 입력 수는 workload마다 `quick`/`fault` 100, `large` 3,000,

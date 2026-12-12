@@ -64,7 +64,7 @@ def runtime():
     return {"python": platform.python_version(), "platform": platform.platform(),
             "machine": platform.machine(), "cpu_count": os.cpu_count(),
             "dependencies": {name: importlib.metadata.version(name) for name in
-                             ("cantools", "opentelemetry-proto", "PyYAML", "python-can", "protobuf",
+                             ("cantools", "opentelemetry-proto", "python-can", "protobuf",
                               "bitstruct", "textparser", "diskcache", "argparse-addons", "crccheck",
                               "packaging", "typing_extensions", "wrapt")}}
 

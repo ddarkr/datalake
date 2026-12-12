@@ -3,7 +3,7 @@
 `decode_once` reads pending session heads without scanning completed history,
 prefetches an ordered raw prefix, and commits the decoded batch atomically.
 
-See also: [operations § can-receiver](operations.md#별도-can-uploader의-서버-receiver).
+See also: [operations § can-receiver](operations.md#임시-pi-can-수신).
 
 ## Design
 

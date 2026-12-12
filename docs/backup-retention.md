@@ -26,7 +26,7 @@
 바이트 한도를 검사하고 기존 파일은 보존합니다.
 
 공유 SST 백업과 retention은 같은 backup prefix의 `_locks/` claim으로 보호합니다.
-서로 다른 prefix의 작업이나 RAW·CAN 업로드를 버킷 단위로 직렬화하지 않습니다.
+서로 다른 prefix의 작업이나 CAN 업로드를 버킷 단위로 직렬화하지 않습니다.
 이 잠금은 원격 저장량의 하드 상한을 보장하지 않습니다. 강한 LIST 일관성이
 전제이며, 남은 claim은 소유자의 종료를 확인하기 전까지 회수하지 마세요.
 
@@ -195,7 +195,7 @@ GC는 세대 retirement 뒤 생존 inventory를 다시 읽고 참조 없는 키�
 허용합니다. 이는 내용 digest 증명이 아닙니다. ETag는 identity 토큰이며
 multipart ETag를 전체 바이트 hash로 해석하지 않습니다.
 
-도구가 쓰는 RAW·CAN archive·control 객체는 명시적 `ChecksumSHA256`
+도구가 쓰는 백업 archive·control 객체는 명시적 `ChecksumSHA256`
 PUT과 응답 echo·HEAD checksum 일치를 요구합니다. 부재·불일치·미지원은
 실패하며 로컬 파일을 보존합니다. metadata-only 성공이나 검증용 전체
 GET fallback은 없습니다. `sha256` metadata만으로 원격 바이트를 검증했다고
@@ -215,8 +215,7 @@ COMPLETE/refs와 retirement 중의 RETIRING이 있습니다. 세대 dict의
 `control_bytes`는 공유 SST와 세대 자체 바이트를 구분합니다. WAL·설정
 tar는 여전히 세대별 full archive이며 DB offline 조건도 유지합니다.
 compaction으로 source identity가 바뀌면 새 객체로 취급합니다. 기존 full
-snapshot을 자동으로 pool로 옮기거나 삭제하지 않으며 RAW의 manifest
-content-addressed 경로도 바꾸지 않습니다.
+snapshot은 기존 위치에 둡니다.
 
 ## 운영 정책
 
@@ -239,27 +238,10 @@ content-addressed 경로도 바꾸지 않습니다.
 `--user`, `--password-env`를 지정하면 같은 경로를 실제 S3 호환 서버에서
 실행합니다. 전용 bucket/prefix만 사용하세요.
 
-최적화 후 결정적 합성 비교는 공개 기준 `75bed47` 대비 절대·상대 비용
-게이트를 모두 통과했습니다. 월간 전망은 정책의 backup+RAW workload와
-단가 가정에 따른 **범위 한정 모델**이며 실제 요금·계정 전체 사용량이
-아닙니다. 소프트웨어 fixture와 원본 hash 복원 oracle의 결과이지 운영
-bucket·공급자 호환성·운영 배포 검증은 아닙니다.
-
-아래는 **HEAD 전환 전** 로컬 MinIO에서 측정한 보존 정책 검증 기록입니다.
-현재 구현의 요청 수나 검증 읽기 bytes를 나타내지 않습니다.
-
-| 입력 | LIST | GET | COPY | PUT | 검증 읽기 bytes (변경 구현) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| 동일 데이터 | 2 | 8 | 2 | 4 | 12,098 |
-| 동일 데이터 재백업 | 2 | 8 | 2 | 4 | 12,105 |
-| 소량 변경 | 2 | 8 | 2 | 4 | 15,251 |
-| 대량 변경 | 2 | 108 | 52 | 4 | 441,058 |
-
-보존 3세대와 중간 세대 pin 정책에서 dry-run 예상 삭제 9,538 bytes가
-실제 감소량과 일치했습니다(366,848 → 357,310 bytes). 정리 후 최신,
-가장 오래된 보존 세대, pin 세대를 각각 빈 격리 디렉터리와 live prefix로
-복원했고 모든 파일 및 SST hash가 일치했습니다. 운영 데이터나 운영
-복구 가능성을 검증한 결과는 아닙니다.
+[비용 정책](../config/cost-budget.json)의 월간 전망에는 1,200 GiB의 주
+저장소, 월 4회 백업과 한 달 보관을 사용합니다. 조회·복원·기타 egress의
+0은 모델의 입력값입니다. CAN archive는 별도 검사를 수행하며 이 월간
+전망에는 포함하지 않습니다. 실제 요청·전송량과 공급자 청구는 따로 확인하세요.
 
 ## 재개 회귀 smoke(격리 fake, 운영 데이터 없음)
 
@@ -275,14 +257,3 @@ t.test_retention_refuses_active_reader_and_concurrent_backup()
 print("retention resume smoke: ok")
 EOF
 ```
-
-## 이슈 #6 재검증 기록(공유 pool 전환 전)
-
-기존 구현을 변경하지 않고 `python3 -m tests.test_backup`과
-`python3 tools/benchmark_backup_retention.py --baseline-root <현재 변경 전 checkout>`
-을 실행했습니다. 격리된 counting-fake에서 동일 데이터 2회·소량 변경·대량
-변경의 백업을 만들고, 최신·가장 오래된 보존·pin 세대를 빈 대상에 복원해
-파일과 SST SHA-256이 모두 일치했습니다. dry-run의 삭제 예상 9,474 bytes는
-실제 저장량 감소(366,524 → 357,050 bytes)와 같았습니다.
-이는 기존 보존 구현의 재검증이며 새로운 복사 I/O 개선이나 실제 S3 공급자,
-운영 bucket 삭제·복구 검증이 아닙니다.

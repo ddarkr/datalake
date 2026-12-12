@@ -166,7 +166,7 @@ class CollectorMeterRegressionTest(unittest.TestCase):
                 body.close()
 
     def test_runtime_and_fake_copy_meters_each_count_only_the_callers_copy(self):
-        with bench.implementation(str(ROOT)) as (bk, _, _):
+        with bench.implementation(str(ROOT)) as (bk, _):
             store = bench.CountingStore({"source": b"payload"})
             client = bk.CountingS3(store, "backup")
             head = client.head_object(Bucket="b", Key="source")
@@ -293,20 +293,9 @@ class RealCollectorTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "auxiliary"):
             bench.compare_implementations(self.measurements["before"], current)
 
-    def test_real_raw_ack_replay_and_can_input_denominators(self):
+    def test_can_input_denominators(self):
         for variant in (self.measurements["before"], self.measurements["current"]):
             auxiliary = variant["auxiliary"]
-            fresh, replay = auxiliary["raw_fresh"], auxiliary["raw_replay"]
-            for case in (fresh, replay):
-                self.assertEqual(case["triples_seen"], 1)
-                self.assertEqual(case["acknowledged"], 1)
-                self.assertIs(case["locals_validated"], True)
-                self.assertEqual(case["input_objects"], 3)
-            self.assertEqual(fresh["input_bytes"], replay["input_bytes"])
-            self.assertEqual(fresh["puts"], 3)
-            self.assertEqual(fresh["new_remote_bytes"], fresh["input_bytes"])
-            for metric in ("puts", "put_bytes", "get_bytes", "new_remote_bytes"):
-                self.assertEqual(replay[metric], 0)
             small, big = auxiliary["can_small"], auxiliary["can_big"]
             self.assertEqual(small["input_objects"], 3)
             self.assertEqual(big["input_objects"], 3)
@@ -353,7 +342,7 @@ class CollectorBoundaryTest(unittest.TestCase):
         store = bench.CountingStore()
         original = {"sst/a.sst": b"original fixture bytes"}
         env = backup_env()
-        with bench.implementation(str(ROOT)) as (bk, _, _), bench._frozen_time():
+        with bench.implementation(str(ROOT)) as (bk, _), bench._frozen_time():
             bench.seed_live(store, "fixture", "owned/live/", original)
             _, bid, local_hashes, root, e = bench.run_backup(
                 bk, store, env, "repeated-identical", "fixture", "owned/live/", "owned/backups/")
@@ -364,42 +353,6 @@ class CollectorBoundaryTest(unittest.TestCase):
                     bench.restore_one(bk, store, e, bid, local_hashes, "newest", "owned/live/", wrong_original)
             finally:
                 shutil.rmtree(root)
-
-    def test_raw_processed_return_is_not_an_ack(self):
-        class FailedPut(bench.CountingStore):
-            def put_object(self, **kw):
-                raise bench._S3Error("AccessDenied", 403)
-
-        bench.make_raw_triple(str(self.tmp_path), "20261014T000000Z-seg", 1024)
-        original = bench.hash_tree(str(self.tmp_path))
-        with bench.implementation(str(ROOT)) as (_, _, raw):
-            with self.assertRaisesRegex(AssertionError, "not acknowledged"):
-                bench.run_raw_once(raw, FailedPut(), "fixture", str(self.tmp_path), "fixture-vehicle", "raw_fresh")
-        self.assertEqual(bench.hash_tree(str(self.tmp_path)), original)
-
-    def test_raw_control_publication_is_counted_without_rejecting_ack_or_replay(self):
-        store = bench.CountingStore()
-        bench.make_raw_triple(str(self.tmp_path), "20261014T000000Z-seg", 1024)
-        with bench.implementation(str(ROOT)) as (_, _, raw):
-            actual = raw.run_once
-
-            def with_claim(*args):
-                key = "budget/_locks/run/claim"
-                store.put_object(Bucket="fixture", Key=key, Body=b"claim")
-                try:
-                    return actual(*args)
-                finally:
-                    store.delete_objects(Bucket="fixture", Delete={"Objects": [{"Key": key}]})
-
-            with patch.object(raw, "run_once", with_claim):
-                fresh = bench.run_raw_once(
-                    raw, store, "fixture", str(self.tmp_path), "fixture-vehicle", "raw_fresh")
-                replay = bench.run_raw_once(
-                    raw, store, "fixture", str(self.tmp_path), "fixture-vehicle", "raw_replay", False)
-        self.assertEqual(fresh["puts"], 4)
-        self.assertEqual(replay["puts"], 1)
-        self.assertEqual(replay["new_remote_bytes"], 0)
-        self.assertEqual((fresh["acknowledged"], replay["acknowledged"]), (1, 1))
 
     def test_deterministic_clock_tokens_and_fixture_mtimes_reset(self):
         runs = []
@@ -464,14 +417,12 @@ class CollectorBoundaryTest(unittest.TestCase):
                 self.assertEqual(metric["errors"]["deletes"], 1)
                 self.assertEqual(metric["retries"], 2)
 
-    def test_owned_cleanup_removes_backup_and_raw_without_touching_other_runs(self):
+    def test_owned_cleanup_removes_backup_without_touching_other_runs(self):
         first, other = "benchmark/run-a/current/", "benchmark/run-b/current/"
-        raw_first, raw_other = ("raw/vehicle/" + bench.raw_vehicle(prefix) + "/" for prefix in (first, other))
         store = bench.CountingStore({first + "backups/id/COMPLETE": b"{}", first + "live/a.sst": b"sst",
-                                     raw_first + "can/a.mf4": b"raw", other + "backups/id/COMPLETE": b"{}",
-                                     raw_other + "can/a.mf4": b"other"})
-        bench.cleanup_owned(store, "fixture", [first, raw_first])
-        self.assertEqual(set(store.objects), {other + "backups/id/COMPLETE", raw_other + "can/a.mf4"})
+                                     other + "backups/id/COMPLETE": b"{}"})
+        bench.cleanup_owned(store, "fixture", [first])
+        self.assertEqual(set(store.objects), {other + "backups/id/COMPLETE"})
 
     def test_owned_cleanup_rejects_delete_errors_and_silent_leftovers(self):
         class DeleteErrors(bench.CountingStore):

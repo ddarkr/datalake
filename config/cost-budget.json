@@ -1,8 +1,7 @@
 {
-  "$schema": "storage-cost-budget/1",
+  "$schema": "storage-cost-budget/2",
   "absolute": {
     "backup_read_ratio_max": 0.05,
-    "raw_readback_ratio_max": 0.05,
     "identical_retained_ratio_max": 0.02,
     "first_backup_allowance_min": 1,
     "first_control_overhead_bytes_max": 65536,
@@ -26,10 +25,6 @@
     "backup_retention_months": 1,
     "backup_input_objects": 120000,
     "retention_runs_per_month": 1,
-    "raw_gib_per_month": 200,
-    "raw_input_objects_per_month": 12000,
-    "raw_retention_months": 1,
-    "raw_replays_per_upload": 1,
     "query_egress_gib": 0,
     "restore_egress_gib": 0,
     "other_egress_gib": 0,
@@ -63,5 +58,5 @@
   },
   "price_source": "https://www.idrive.com/s3-storage-e2/faq-pricing#egress-policy",
   "price_checked": "2026-10-14",
-  "workload_note": "SYNTHETIC public assumptions, not usage: 1200 GiB live/120000 objects, 4 scheduled backup runs (two unchanged, one small and one large measured change), one-month shared-pool/change/archive retention, 200 GiB RAW/12000 objects retained one month with one replay. Query, restore and unknown other egress explicitly assumed 0, not observed zero. Fixed 1200 GiB allowance basis never grows with candidate storage. Conservative paygo plan model: max($6/month minimum, decimal GB-month * $0.006 storage-overuse rate), API requests priced $0 but always calculated, egress $0.01/decimal GB and 3x allowance; official FAQ reviewed on price_checked. CAN is separately gated, not included in this backup+RAW scoped projection. This is not account billing telemetry; no price fetching in CI."
+  "workload_note": "SYNTHETIC public assumptions, not usage: 1200 GiB live/120000 objects, 4 scheduled backup runs (two unchanged, one small and one large measured change), one-month shared-pool/change/archive retention. Query, restore and unknown other egress explicitly assumed 0, not observed zero. Fixed 1200 GiB allowance basis never grows with candidate storage. Conservative paygo plan model: max($6/month minimum, decimal GB-month * $0.006 storage-overuse rate), API requests priced $0 but always calculated, egress $0.01/decimal GB and 3x allowance; official FAQ reviewed on price_checked. CAN is separately gated, not included in this backup projection. This is not account billing telemetry; no price fetching in CI."
 }

@@ -7,7 +7,6 @@ import tempfile
 from pathlib import Path
 
 from scripts.storage import storage_metrics as sm
-from scripts.vehicle.raw import raw_upload as upl
 
 ENV_KEYS = ("GREPTIME_STORAGE_TYPE", "S3_ENDPOINT_URL", "S3_BUCKET",
             "S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY")
@@ -35,8 +34,6 @@ class InventoryTest(unittest.TestCase):
     def setUp(self):
         self._old_env = {k: os.environ.get(k) for k in ENV_KEYS}
         self._old_s = dict(sm._S)
-        self._old_m = dict(upl._M)
-        self._old_helper = upl._bucket_inventory
 
     def tearDown(self):
         for k, v in self._old_env.items():
@@ -46,9 +43,6 @@ class InventoryTest(unittest.TestCase):
                 os.environ[k] = v
         sm._S.clear()
         sm._S.update(self._old_s)
-        upl._M.clear()
-        upl._M.update(self._old_m)
-        upl._bucket_inventory = self._old_helper
 
     def _s3env(self):
         os.environ.update(GREPTIME_STORAGE_TYPE="S3", S3_ENDPOINT_URL="https://x",
@@ -63,20 +57,6 @@ class InventoryTest(unittest.TestCase):
     def test_empty_bucket_is_real_zero(self):
         cli = FakeList([{"IsTruncated": False}])
         self.assertEqual(sm.bucket_inventory(cli, "b"), (0, 0))
-
-    def test_failure_keeps_prior_never_zero(self):
-        upl._bucket_inventory = lambda c, b: (100, 4)  # noqa: E731
-        upl.refresh_inventory(object(), "b")
-        self.assertEqual(upl._M["inventory_success"], 1)
-
-        def _boom(client, bucket):
-            raise ConnectionError("down")
-        upl._bucket_inventory = _boom
-        upl.refresh_inventory(object(), "b")
-        # Prior totals survive; failure is explicit, never a fake zero.
-        self.assertEqual((upl._M["bucket_bytes"], upl._M["bucket_objects"]),
-                         (100, 4))
-        self.assertEqual(upl._M["inventory_success"], 0)
 
     def test_file_mode_never_touches_s3(self):
         os.environ.update(GREPTIME_STORAGE_TYPE="File", S3_ENDPOINT_URL="https://x",

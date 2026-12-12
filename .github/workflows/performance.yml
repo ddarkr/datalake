@@ -132,7 +132,7 @@ jobs:
               cd "$revision"
               python -m unittest \
                 tests.test_can_receiver tests.test_can_decoder tests.test_can_otlp_wire \
-                tests.test_fleet tests.test_vss tests.test_activity -v
+                tests.test_activity -v
             ) 2>&1 | tee "$RUNNER_TEMP/performance/correctness-$revision.log"
           done
 

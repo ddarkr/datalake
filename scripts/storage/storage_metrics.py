@@ -2,11 +2,7 @@
 """S3 bucket usage inventory plus receiver raw-archive observability.
 
 Reports what is really in the bucket (live SSTs, existing backups,
-historical objects) via paginated ListObjectsV2. The raw MF4 bucket is
-separate and never counted here.
-
-Shared helper: raw_upload.py imports bucket_inventory() for its own Raw
-bucket with its own limited key; keys never cross services.
+historical objects) via paginated ListObjectsV2.
 
 Metrics (port 9105, internal only):
   datalake_s3_bucket_bytes{scope="greptime"}

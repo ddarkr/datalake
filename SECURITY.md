@@ -17,7 +17,7 @@ Do not open a public issue or PR comment for a suspected vulnerability.
 
 ## Scope notes
 
-- This project handles vehicle telemetry and credentials-adjacent config; treat
-  any `.env` content and vehicle data as sensitive by default.
+- This project handles coding-agent metadata and temporary Pi telemetry; treat
+  credentials, session data and raw captures as sensitive by default.
 - No supported-version guarantee or response-time SLA is stated here. Reports
   are reviewed on a best-effort basis by the maintainer.

@@ -12,13 +12,16 @@ import urllib.request
 # 파일 provisioning과 같은 UID를 사용해 폴더 이동 뒤에도 대시보드 위치를 유지합니다.
 FOLDERS = (
     ("datalake-ai", "AI", ""),
-    ("datalake-home", "홈", ""),
-    ("datalake-vehicle", "차량", ""),
+    ("datalake-operations", "운영", ""),
+)
+# 기존 볼륨은 파일 공급자가 대시보드를 정리한 뒤, 비어 있는 이전 폴더만 제거합니다.
+RETIRED_FOLDERS = (
     ("datalake-drives", "주행", "datalake-vehicle"),
     ("datalake-charging", "충전", "datalake-vehicle"),
     ("datalake-battery", "배터리", "datalake-vehicle"),
     ("datalake-can", "CAN 신호", "datalake-vehicle"),
-    ("datalake-operations", "운영", ""),
+    ("datalake-home", "홈", ""),
+    ("datalake-vehicle", "차량", ""),
 )
 # Grafana 12.4.0이 제공하는 폴더 리소스 버전입니다.
 API = "/apis/folder.grafana.app/v1beta1/namespaces/default/folders"
@@ -26,6 +29,26 @@ API = "/apis/folder.grafana.app/v1beta1/namespaces/default/folders"
 
 class FolderError(RuntimeError):
     pass
+
+
+def remove_retired_folders(request, root_uid):
+    for uid, title, parent in RETIRED_FOLDERS:
+        path = API + "/" + uid
+        folder = request("GET", path, missing_ok=True)
+        if folder is None or folder["spec"]["title"] != title:
+            continue
+        metadata = folder["metadata"]
+        actual_parent = metadata.get("annotations", {}).get("grafana.app/folder", "")
+        if actual_parent not in ("", parent or root_uid):
+            continue
+        counts = request("GET", path + "/counts", missing_ok=True)
+        if counts is None or not isinstance(counts.get("counts"), list):
+            continue
+        if any(entry.get("count") != 0 for entry in counts["counts"]):
+            continue
+        request("DELETE", path, {"preconditions": {
+            "uid": metadata["uid"], "resourceVersion": metadata["resourceVersion"],
+        }}, missing_ok=True)
 
 
 def reconcile(request):
@@ -64,6 +87,7 @@ def reconcile(request):
             folder["spec"]["title"] = title
             annotations["grafana.app/folder"] = parent
             request("PUT", path, folder)
+    remove_retired_folders(request, root_uid)
     return root_uid
 
 

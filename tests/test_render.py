@@ -195,27 +195,29 @@ def test_preflight_identity_change_fails_closed(tmp_path):
     assert r2.returncode != 0
     assert "storage backend identity changed" in r2.stderr
 
-def test_fleet_fragment_renders_runtime_bundle():
-    # Preserve the operational opt-in, private endpoint, and persistent state.
-    frag = render.load_fragment(str(ROOT / "compose" / "tesla-fleet.yaml"))
-    svc = frag["services"]["tesla-fleet-recorder"]
-    assert svc["profiles"] == ["fleet"]
-    env = dict(svc.get("environment") or {})
-    assert "FLEET_ZMQ_TOPICS" in env and "CONFIG_VERSION" in env
-    assert "tesla_alerts" in env["FLEET_ZMQ_TOPICS"]
-    assert "tesla-helper-net" in (svc.get("networks") or [])
-    vols = svc.get("volumes") or []
-    assert any(str(v).startswith("fleet-data:") for v in vols)
-    assert any(str(v).startswith("fleet-venv:") for v in vols)
-    assert not any("POLL" in k or "VEHICLE_DATA" in k for k in env)
-    merged = render.merge_docs(
-        [frag, render.load_fragment(str(ROOT / "compose" / "core.yaml"))])
-    assert set(merged["configs"]) != set()
+
+def test_supported_profiles_render_runtime_bundle():
+    names = ("core", "database", "ingest", "grafana", "backup", "can-receiver")
+    merged = render.merge_docs(render.load_fragment(ROOT / "compose" / f"{name}.yaml") for name in names)
+    render.check_final(merged)
+    services = merged["services"]
+    assert {profile for service in services.values() for profile in service["profiles"]} == {
+        "server", "backup", "can-receiver",
+    }
+    assert {name for name, service in services.items() if "can-receiver" in service["profiles"]} == {
+        "can-receiver", "can-receiver-deps", "can-worker",
+    }
+    for name in ("can-receiver", "can-worker"):
+        assert services[name]["depends_on"]["can-receiver-deps"]["condition"] == "service_completed_successfully"
+        assert "can-receiver-raw:/data" in services[name]["volumes"]
+    assert "can-receiver-definitions:/definitions:ro" in services["can-worker"]["volumes"]
+    for config in services["can-receiver-deps"]["configs"]:
+        assert merged["configs"][config["source"]]["content"]
 
 
 if __name__ == "__main__":
     test_final_forbids_remote_mounts()
-    test_fleet_fragment_renders_runtime_bundle()
+    test_supported_profiles_render_runtime_bundle()
     for check in (
         test_xsource_roundtrip,
         test_duplicate_service_fails, test_xsource_escape_fails,
@@ -231,4 +233,4 @@ if __name__ == "__main__":
     ):
         with tempfile.TemporaryDirectory() as directory:
             check(Path(directory))
-    print("test_render: ok (14 checks)")
+    print("test_render: ok (15 checks)")

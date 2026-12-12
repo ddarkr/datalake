@@ -37,8 +37,7 @@
 #   unreadable objects fail closed -> restores missing SSTs with HEAD checks
 #   (historical SHA256 snapshots retain their original restore checks) -> staged
 #   tar populate. Failure deletes only this run's writes. Metadata is not byte proof.
-# Never set lifecycle expiry on the backup prefix; the raw MF4 bucket is
-# separate and never touched.
+# Never set lifecycle expiry on the backup prefix.
 # Fresh-host/disaster recovery: fresh COMPOSE_PROJECT_NAME (empty volumes by
 # construction) + same `.env`; S3 restore pulls the tar from S3 itself.
 # File mode sets BACKUP_VOLUME_NAME to the existing backup volume and

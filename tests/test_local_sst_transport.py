@@ -10,32 +10,29 @@ import urllib.error
 from unittest.mock import patch
 
 from scripts.analytics import aggregate as agg
-from scripts.analytics.battery import battery_runtime as battery
 from scripts.database import greptime_flight as flight
 
 
 class LocalSstTransportTests(unittest.TestCase):
     def test_missing_endpoint_never_becomes_missing_table(self):
-        for module in (agg, battery):
-            error = urllib.error.HTTPError("http://localhost/v1/local-sql", 404,
-                                           "not found", {}, io.BytesIO(b"not found"))
-            with patch.dict(os.environ, AGG_LOCAL_SST_ONLY="1"), patch.object(
-                    module.urllib.request, "urlopen", side_effect=error) as request:
-                with self.assertRaises(module.LocalSstTransportError) as caught:
-                    module.request_sql("http://localhost", "", "test", "SELECT * FROM raw")
-                self.assertFalse(module.is_missing_table(caught.exception))
-                self.assertEqual(request.call_count, 1)
+        error = urllib.error.HTTPError("http://localhost/v1/local-sql", 404,
+                                       "not found", {}, io.BytesIO(b"not found"))
+        with patch.dict(os.environ, AGG_LOCAL_SST_ONLY="1"), patch.object(
+                agg.urllib.request, "urlopen", side_effect=error) as request:
+            with self.assertRaises(agg.LocalSstTransportError) as caught:
+                agg.request_sql("http://localhost", "", "test", "SELECT * FROM raw")
+            self.assertFalse(agg.is_missing_table(caught.exception))
+            self.assertEqual(request.call_count, 1)
 
     def test_invalid_configuration_fails_before_network(self):
         for value in ("", "true", "false", "2", " 1", "01"):
-            with patch.dict(os.environ, AGG_LOCAL_SST_ONLY=value):
+            with patch.dict(os.environ, AGG_LOCAL_SST_ONLY=value), patch.object(
+                    agg.urllib.request, "urlopen") as request:
                 with self.assertRaisesRegex(agg.SqlError, "AGG_LOCAL_SST_ONLY"):
                     agg.load_cfg()
-                for module, error in ((agg, agg.SqlError), (battery, battery.BatteryError)):
-                    with patch.object(module.urllib.request, "urlopen") as request:
-                        with self.assertRaisesRegex(error, "AGG_LOCAL_SST_ONLY"):
-                            module.request_sql("http://localhost", "", "test", "SELECT 1")
-                        request.assert_not_called()
+                with self.assertRaisesRegex(agg.SqlError, "AGG_LOCAL_SST_ONLY"):
+                    agg.request_sql("http://localhost", "", "test", "SELECT 1")
+                request.assert_not_called()
 
     def test_strict_action_failure_after_terminal_fence_is_not_success(self):
         calls, decoded = [], []

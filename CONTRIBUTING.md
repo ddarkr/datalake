@@ -14,11 +14,11 @@ Short rules for external contributions. The full workflow lives in
 - Tests must not write to a production server or a real vehicle. Use
   `.env.example`-based checks and synthetic fixtures. Isolated loopback
   servers or throwaway containers are allowed; existing GreptimeDB, S3,
-  SocketCAN, and Fleet endpoints are not test targets.
-- Do not commit secrets, vehicle identifiers, calibration values tied to a
-  real vehicle, or internal host/path details. Public examples must be
+  and Pi endpoints are not test targets.
+- Do not commit secrets, vehicle identifiers, session metadata,
+  raw captures, or internal host/path details. Public examples must be
   synthetic.
-- Keep external DBC files, VSS definitions, and NASA `.mat` data outside the
+- Keep external DBC files and companion definitions outside the
   public repository. Follow the input provenance rules in `docs/operations.md`
   and the separate terms in `THIRD_PARTY_NOTICES.md`.
 

@@ -3,7 +3,7 @@ services:
     image: ${ALLOY_IMAGE:-grafana/alloy:v1.19.2}
     profiles: [server]
     labels:
-      datalake.ingest-revision: "2"
+      datalake.ingest-revision: "3"
     ports:
       - ${OTLP_GRPC_BIND_ADDRESS:-127.0.0.1}:${OTLP_GRPC_PORT:-4317}:4317
       - ${OTLP_HTTP_BIND_ADDRESS:-127.0.0.1}:${OTLP_HTTP_PORT:-4318}:4318
@@ -20,8 +20,6 @@ services:
       OTLP_BATCH_MAX_SIZE: ${OTLP_BATCH_MAX_SIZE:-500}
       OTLP_BATCH_FLUSH_TIMEOUT: ${OTLP_BATCH_FLUSH_TIMEOUT:-5s}
       INFRA_SCRAPE_INTERVAL: ${INFRA_SCRAPE_INTERVAL:-30s}
-      TELEGRAF_SCRAPE_TARGETS: "${TELEGRAF_SCRAPE_TARGETS:-[]}"
-      VEHICLE_METRICS_TARGETS: "${VEHICLE_METRICS_TARGETS:-[]}"
     configs:
       - source: alloy_config
         target: /etc/alloy/config.alloy
@@ -49,50 +47,6 @@ services:
     configs:
       - source: trace_privacy_script
         target: /app/scripts/telemetry/trace_privacy.py
-    restart: unless-stopped
-
-  alloy-home:
-    image: ${ALLOY_IMAGE:-grafana/alloy:v1.19.2}
-    profiles: [home]
-    command: ["run", "--storage.path=/var/lib/alloy/data", "/etc/alloy/config.alloy"]
-    environment:
-      GREPTIME_HTTP_URL: ${GREPTIME_HTTP_URL:-http://greptimedb:4000}
-      GREPTIME_DB: ${GREPTIME_DB:-datalake}
-      GREPTIME_USER: ${GREPTIME_USER:-}
-      GREPTIME_PASSWORD: ${GREPTIME_PASSWORD:-}
-      HA_HOST: ${HA_HOST:-127.0.0.1:8123}
-      HA_SCHEME: ${HA_SCHEME:-http}
-      HA_TOKEN: ${HA_TOKEN:-}
-      HA_SCRAPE_INTERVAL: ${HA_SCRAPE_INTERVAL:-60s}
-    configs:
-      - source: alloy_home_config
-        target: /etc/alloy/config.alloy
-    volumes:
-      - alloy-home-data:/var/lib/alloy/data
-    depends_on:
-      db-schema:
-        condition: service_completed_successfully
-    restart: unless-stopped
-
-  telegraf:
-    image: ${TELEGRAF_IMAGE:-telegraf:1.40.0}
-    user: telegraf:telegraf
-    profiles: [mqtt]
-    ports:
-      - ${TELEGRAF_BIND_ADDRESS:-127.0.0.1}:${TELEGRAF_PORT:-9273}:9273
-    environment:
-      MQTT_USERNAME: ${MQTT_USERNAME:-}
-      MQTT_PASSWORD: ${MQTT_PASSWORD:-}
-      GREPTIME_USER: ${GREPTIME_USER:-}
-      GREPTIME_PASSWORD: ${GREPTIME_PASSWORD:-}
-    configs:
-      - source: telegraf_config
-        target: /etc/telegraf/telegraf.conf
-    volumes:
-      - telegraf-buffer:/var/lib/telegraf
-    depends_on:
-      db-schema:
-        condition: service_completed_successfully
     restart: unless-stopped
 
 configs:
@@ -695,34 +649,13 @@ configs:
         }
       }
 
-      // Self scrape: no auth. GreptimeDB has its own authenticated scrape
-      // below. Optional target lists default to [] (no scrape, no false up=0).
+      // Self scrape: no auth. GreptimeDB uses authenticated scraping below.
       prometheus.scrape "infra" {
         targets = [
           {"__address__" = "127.0.0.1:12345", "job" = "alloy"},
           {"__address__" = "storage-metrics:9105", "job" = "storage-metrics"},
           {"__address__" = "trace-privacy:4320", "job" = "trace-privacy"},
         ]
-        honor_labels    = true
-        scrape_interval = sys.env("INFRA_SCRAPE_INTERVAL")
-        forward_to      = [prometheus.remote_write.greptime.receiver]
-      }
-
-      // Telegraf scrape only when the mqtt profile is on: set
-      // TELEGRAF_SCRAPE_TARGETS='[{"__address__":"telegraf:9273","job":"telegraf"}]'.
-      prometheus.scrape "telegraf" {
-        targets         = encoding.from_json(sys.env("TELEGRAF_SCRAPE_TARGETS"))
-        honor_labels    = true
-        scrape_interval = sys.env("INFRA_SCRAPE_INTERVAL")
-        forward_to      = [prometheus.remote_write.greptime.receiver]
-      }
-
-      // Vehicle exporters run on the Pi (remote/Tailscale). Set e.g.
-      // VEHICLE_METRICS_TARGETS='[{"__address__":"<pi>:9102","job":"vehicle-raw-recorder"},{"__address__":"<pi>:9103","job":"vehicle-raw-uploader"},{"__address__":"<pi>:9104","job":"vss-recorder"}]'.
-      // Empty (default) means no vehicle scrape; dashboards must treat the
-      // absent series as not-configured, not as an outage.
-      prometheus.scrape "vehicle" {
-        targets         = encoding.from_json(sys.env("VEHICLE_METRICS_TARGETS"))
         honor_labels    = true
         scrape_interval = sys.env("INFRA_SCRAPE_INTERVAL")
         forward_to      = [prometheus.remote_write.greptime.receiver]
@@ -751,75 +684,5 @@ configs:
           }
         }
       }
-  alloy_home_config:
-    content: |
-      // Home profile: HA /api/prometheus scrape -> GreptimeDB remote_write. No ingress.
-      prometheus.scrape "ha" {
-        targets         = [{"__address__" = sys.env("HA_HOST")}]
-        scheme          = sys.env("HA_SCHEME")
-        metrics_path    = "/api/prometheus"
-        scrape_interval = sys.env("HA_SCRAPE_INTERVAL")
-        job_name        = "homeassistant"
-        bearer_token    = sys.env("HA_TOKEN")
-        forward_to      = [prometheus.remote_write.greptime.receiver]
-      }
-
-      prometheus.remote_write "greptime" {
-        external_labels = {"source" = "homeassistant"}
-        endpoint {
-          url = sys.env("GREPTIME_HTTP_URL") + "/v1/prometheus/write?db=" + sys.env("GREPTIME_DB")
-          basic_auth {
-            username = sys.env("GREPTIME_USER")
-            password = sys.env("GREPTIME_PASSWORD")
-          }
-        }
-      }
-  telegraf_config:
-    content: |
-      # MQTT consumer -> GreptimeDB InfluxDB v1 API (/v1/influxdb/write). No local broker.
-      # Escaped dollars defer credentials to Telegraf's runtime environment.
-      # Other interpolation uses Compose-time settings with safe defaults.
-      # Disk buffer keys verified in Telegraf v1.40 config.AgentConfig.
-      [agent]
-        interval = "60s"
-        flush_interval = "30s"
-        metric_batch_size = 1000
-        metric_buffer_limit = 10000
-        buffer_strategy = "disk_write_through"
-        buffer_directory = "/var/lib/telegraf/buffer"
-        buffer_disk_sync = true
-
-      [[inputs.mqtt_consumer]]
-        servers = ["${MQTT_BROKER:-tcp://127.0.0.1:1883}"]
-        topics = ${MQTT_TOPICS:-["home/#"]}
-        topic_tag = "topic"
-        qos = 1
-        persistent_session = true
-        client_id = "${MQTT_CLIENT_ID:-datalake-telegraf}"
-        username = "$${MQTT_USERNAME}"
-        password = "$${MQTT_PASSWORD}"
-        max_undelivered_messages = 1000
-        data_format = "${MQTT_DATA_FORMAT:-json}"
-
-      [[inputs.internal]]
-        collect_memstats = false
-
-      [[outputs.influxdb]]
-        urls = ["${GREPTIME_HTTP_URL:-http://greptimedb:4000}/v1/influxdb"]
-        database = "${GREPTIME_DB:-datalake}"
-        username = "$${GREPTIME_USER}"
-        password = "$${GREPTIME_PASSWORD}"
-        skip_database_creation = true
-        timeout = "10s"
-
-      # internal_* only: mqtt_consumer measurements stay in GreptimeDB via the
-      # influxdb output; re-exposing them here would double-ingest on scrape.
-      [[outputs.prometheus_client]]
-        listen = ":9273"
-        path = "/metrics"
-        namepass = ["internal_*"]
-
 volumes:
   alloy-data: {}
-  alloy-home-data: {}
-  telegraf-buffer: {}

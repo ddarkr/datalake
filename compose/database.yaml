@@ -5,15 +5,6 @@
 # x-source (no external file refs in the final bundle).
 #
 # Backup owns backup-data; aggregate shares it only for operational status.
-#
-# Battery analytics ride on the existing aggregate service (profile: server).
-# The cached aggregate venv adds Flight transport dependencies, not scipy:
-# battery_reference .mat loading remains unavailable; its stdlib record/JSON
-# helpers stay importable. Analysis JSON mounts
-# read-only from a native Compose config. Public defaults are {}; operator
-# calibration/model JSON comes from the private .env or Compose override.
-# x-source paths are constrained to the repository, not checked against Git;
-# never embed private data in tracked fragments or the generated bundle.
 
 services:
   db-schema:
@@ -21,7 +12,7 @@ services:
     profiles: [server]
     # Inline script changes need a service revision to trigger recreation.
     labels:
-      datalake.schema-revision: "13"
+      datalake.schema-revision: "14"
     depends_on:
       greptimedb:
         condition: service_started
@@ -67,7 +58,7 @@ services:
     profiles: [server]
     cpus: ${AGG_CPUS:-1.0}
     labels:
-      datalake.aggregate-revision: "52"
+      datalake.aggregate-revision: "53"
     depends_on:
       greptimedb:
         condition: service_started
@@ -88,25 +79,7 @@ services:
       AGG_LOOKBACK_HOURS: ${AGG_LOOKBACK_HOURS:-30}
       AGG_MAX_ROWS: ${AGG_MAX_ROWS:-200000}
       AGG_AI_FULL_REBUILD: ${AGG_AI_FULL_REBUILD:-}
-      BATTERY_ANALYSIS_CONFIG: ${BATTERY_ANALYSIS_CONFIG:-/app/battery-analysis.json}
-      BATTERY_LOOKBACK_HOURS: ${BATTERY_LOOKBACK_HOURS:-}
-      BATTERY_MAX_ROWS: ${BATTERY_MAX_ROWS:-}
-      BATTERY_BACKFILL_START: ${BATTERY_BACKFILL_START:-}
-      BATTERY_BACKFILL_END: ${BATTERY_BACKFILL_END:-}
       OTEL_TTL: ${OTEL_TTL:-}
-      HOME_RAW_TTL: ${HOME_RAW_TTL:-90d}
-      VEHICLE_SPEED_PATH: ${VEHICLE_SPEED_PATH:-}
-      VEHICLE_SOC_PATH: ${VEHICLE_SOC_PATH:-}
-      VEHICLE_DRIVE_ENERGY_PATH: ${VEHICLE_DRIVE_ENERGY_PATH:-}
-      VEHICLE_CHARGE_ENERGY_PATH: ${VEHICLE_CHARGE_ENERGY_PATH:-}
-      VEHICLE_CHARGING_POWER_PATH: ${VEHICLE_CHARGING_POWER_PATH:-}
-      VEHICLE_CHARGING_PATH: ${VEHICLE_CHARGING_PATH:-}
-      VEHICLE_ID: ${VEHICLE_ID:-}
-      TRIP_GAP_MINUTES: ${TRIP_GAP_MINUTES:-10}
-      TRIP_MIN_SPEED_KPH: ${TRIP_MIN_SPEED_KPH:-1}
-      CHARGE_GAP_MINUTES: ${CHARGE_GAP_MINUTES:-30}
-      VEHICLE_SIGNAL_MAX_AGE_SECONDS: ${VEHICLE_SIGNAL_MAX_AGE_SECONDS:-300}
-      HOME_AGG_SOURCES: "${HOME_AGG_SOURCES:-[]}"
     configs:
       - source: aggregate_py
         target: /app/scripts/analytics/aggregate.py
@@ -119,33 +92,6 @@ services:
         mode: 0444
       - source: activity_py
         target: /app/scripts/telemetry/activity.py
-        mode: 0444
-      - source: battery_common_py
-        target: /app/scripts/analytics/battery/battery_common.py
-        mode: 0444
-      - source: battery_reference_py
-        target: /app/scripts/analytics/battery/battery_reference.py
-        mode: 0444
-      - source: battery_conditions_py
-        target: /app/scripts/analytics/battery/battery_conditions.py
-        mode: 0444
-      - source: battery_energy_py
-        target: /app/scripts/analytics/battery/battery_energy.py
-        mode: 0444
-      - source: battery_electrical_py
-        target: /app/scripts/analytics/battery/battery_electrical.py
-        mode: 0444
-      - source: battery_rul_py
-        target: /app/scripts/analytics/battery/battery_rul.py
-        mode: 0444
-      - source: battery_alerts_py
-        target: /app/scripts/analytics/battery/battery_alerts.py
-        mode: 0444
-      - source: battery_runtime_py
-        target: /app/scripts/analytics/battery/battery_runtime.py
-        mode: 0444
-      - source: battery_analysis_json
-        target: /app/battery-analysis.json
         mode: 0444
     volumes:
       - backup-data:/ops
@@ -166,24 +112,6 @@ configs:
     x-source: scripts/analytics/ai_recovery.py
   activity_py:
     x-source: scripts/telemetry/activity.py
-  battery_common_py:
-    x-source: scripts/analytics/battery/battery_common.py
-  battery_reference_py:
-    x-source: scripts/analytics/battery/battery_reference.py
-  battery_conditions_py:
-    x-source: scripts/analytics/battery/battery_conditions.py
-  battery_energy_py:
-    x-source: scripts/analytics/battery/battery_energy.py
-  battery_electrical_py:
-    x-source: scripts/analytics/battery/battery_electrical.py
-  battery_rul_py:
-    x-source: scripts/analytics/battery/battery_rul.py
-  battery_alerts_py:
-    x-source: scripts/analytics/battery/battery_alerts.py
-  battery_runtime_py:
-    x-source: scripts/analytics/battery/battery_runtime.py
-  battery_analysis_json:
-    content: ${BATTERY_ANALYSIS_CONFIG_JSON:-{}}
 
 volumes:
   aggregate-venv:

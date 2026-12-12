@@ -18,6 +18,7 @@ import argparse
 import datetime
 import hashlib
 import json
+import math
 import os
 import random
 import re
@@ -70,88 +71,34 @@ def proven_zero_payload(cost):
     return cost["payload_read_bytes"] == 0 and cost["unknown_read_bytes"] == 0
 
 
-
 def prove_repository_paths(c):
-    import base64
-    import datetime as dt
-    import math
     from pathlib import Path
     import subprocess
     from unittest.mock import patch
-    from scripts.analytics import aggregate as agg
-    from scripts.database import db_init
     from scripts.storage import backup
     from tools.s3_meter import S3Meter
     bench = b
-    ctx = (c['base'], base64.b64encode(('%s:%s' % c['auth']).encode()).decode(), 'public')
     phases = {}
 
-    def measure(name, action, kind="analytics_nonquery"):
+    def measure_query(name, base):
         before = bench.snap_get(c['snap_port'])
-        result = action()
+        result = oracle(base)
         after = bench.snap_get(c['snap_port'])
         delta = meter_delta(before, after)
-        kind = "user_query" if "user_query" in name else kind
-        phases[name] = dict(delta, result=result, kind=kind)
-        if kind == "user_query":
-            c["query_costs"].append(delta)
+        phases[name] = dict(delta, result=result, kind="user_query")
+        c["query_costs"].append(delta)
         bench.validate_meter_errors(after)
         return result
 
-    sql = lambda statement: bench.gsql(c['base'], statement, auth=c['auth'])
-    keep = {'vehicle_signal', 'vehicle_agg', 'trip_summary', 'charge_session',
-            'vehicle_signal_dirty', 'vehicle_aggregate_checkpoint'}
-    for name, ddl in db_init.ddl_statements(''):
-        if name in keep:
-            sql(ddl)
-    origin = dt.datetime(2026, 1, 2)
-    paths = {'speed': 'Vehicle.Speed', 'soc': '', 'drive_energy': '',
-             'charge_energy': '', 'power': '', 'charging': ''}
-    cfg = {'vehicle': 'proof-car', 'lookback_h': 3, 'max_rows': 200000,
-           'paths': paths, 'trip_gap_min': 10, 'charge_gap_min': 30,
-           'trip_min_speed_kph': 1.0, 'signal_max_age_s': 300,
-           'battery_config': '', 'interval_s': 300}
+    def oracle(base):
+        row, = bench.grecords(
+            base, 'SELECT COUNT(*) AS n,SUM(value_num) AS total FROM ' + bench.TABLE,
+            auth=c['auth'])
+        if int(row['n']) != c['rows']:
+            raise AssertionError('backup source row count differs from fixture')
+        return {'rows': int(row['n']), 'sum': float(row['total'])}
 
-    def ingest():
-        for hour in range(2):
-            values = []
-            for minute in range(60):
-                at = origin + dt.timedelta(hours=hour, minutes=minute)
-                speed = 36 if 1 <= minute <= 10 else 0
-                values.append("('%s','proof-car','Vehicle.Speed','can','proof-%s-%s',"
-                              "'proof-epoch',%s,'km/h','Speed','valid')" %
-                              (at.strftime('%Y-%m-%d %H:%M:%S'), hour, minute, speed))
-            sql('INSERT INTO vehicle_signal(event_time,vehicle,path,source,event_id,'
-                'decode_epoch,value_num,unit,source_field,quality) VALUES ' + ','.join(values))
-            at = origin + dt.timedelta(hours=hour)
-            sql("INSERT INTO vehicle_signal_dirty VALUES ('%s','proof-car','can',"
-                "'proof-epoch','generation-1','%s')" % (at, at))
-            sql("ADMIN flush_table('vehicle_signal')")
-        return {'raw_rows': 120, 'dirty_hours': 2}
-
-    measure('repository_ingest_flush', ingest, kind="nonquery")
-    now = origin + dt.timedelta(hours=3)
-    completed = measure('repository_dirty_rollup_trip',
-                        lambda: agg.vehicle_history_section(ctx, cfg, now=now))
-    if completed != 2:
-        raise AssertionError('actual CAN coordinator did not checkpoint both hours')
-    repeated = measure('repository_unchanged_dirty',
-                       lambda: agg.vehicle_history_section(ctx, cfg, now=now))
-    if repeated != 0:
-        raise AssertionError('unchanged notification replayed raw work')
-
-    def oracle():
-        raw = bench.grecords(c['base'], 'SELECT COUNT(*) AS n, SUM(value_num) AS total FROM vehicle_signal', auth=c['auth'])
-        assert int(raw[0]['n']) == 120 and float(raw[0]['total']) == 720
-        hour = bench.grecords(c['base'], "SELECT avg_value,min_value,max_value,sample_count FROM vehicle_agg WHERE resolution='1h' AND vehicle='proof-car' ORDER BY window_start", auth=c['auth'])
-        assert len(hour) == 2
-        assert all(math.isclose(float(r['avg_value']), 6) and float(r['min_value']) == 0 and float(r['max_value']) == 36 and int(r['sample_count']) == 60 for r in hour)
-        trips = bench.grecords(c['base'], "SELECT duration_s,distance_km FROM trip_summary WHERE vehicle='proof-car' ORDER BY started_at", auth=c['auth'])
-        assert len(trips) == 2
-        assert all(math.isclose(float(r['duration_s']), 600) and math.isclose(float(r['distance_km']), 5.7) for r in trips)
-        return {'raw_rows': 120, 'hourly_values_exact': True, 'trip_count': 2, 'trip_duration_seconds': 600, 'trip_distance_km': 5.7}
-
-    measure('repository_user_query_oracle', oracle)
+    expected = measure_query('repository_user_query_oracle', c['base'])
     rc, _, err = bench.compose_run(c['tmp'], c['project'], c['env'], 'stop', '--timeout', '60', 'greptimedb')
     if rc:
         raise RuntimeError('owned DB stop failed: ' + bench._redact(err))
@@ -253,23 +200,18 @@ def prove_repository_paths(c):
                 rc, _, err = bench.sh(command)
                 if rc:
                     raise RuntimeError('owned recovery DB start failed: ' + bench._redact(err))
-                original_base = c['base']
                 try:
                     bench.gwait(restored_base, auth=c['auth'])
-                    c['base'] = restored_base
-                    recovered_vehicle = oracle()
-                    observed = bench.grecords(restored_base, 'SELECT COUNT(*) AS n,SUM(value_num) AS total FROM ' + bench.TABLE, auth=c['auth'])[0]
-                    expected_sum = sum(bench.fixture_row(i, c['rows'])[4] for i in range(c['rows']))
-                    assert int(observed['n']) == c['rows'] and math.isclose(float(observed['total']), expected_sum)
+                    observed = oracle(restored_base)
+                    if not math.isclose(observed['sum'], expected['sum']):
+                        raise AssertionError('recovered rows differ from backup source')
                     restore_cost = meter_delta(before, after)
                     c["restore_costs"].append(restore_cost)
                     phases['repository_disaster_recovery_boundary'] = dict(
                         restore_cost, kind='restore_exception',
-                        archive_sha256_verified=True, native_recovered_rows=int(observed['n']),
-                        vehicle_oracle=recovered_vehicle,
+                        archive_sha256_verified=True, native_recovered_rows=observed['rows'],
                         note='Remote-only disaster recovery retrieval remains in overall totals.')
                 finally:
-                    c['base'] = original_base
                     rc, _, err = bench.sh(['docker', 'stop', '--time', '60', restore_container])
                     if rc:
                         raise RuntimeError('owned recovery DB stop failed: ' + bench._redact(err))
@@ -287,8 +229,12 @@ def prove_repository_paths(c):
     after = bench.snap_get(c['snap_port'])
     phases['repository_restart_after_backup'] = dict(
         meter_delta(before, after), kind="nonquery")
-    measure('repository_post_backup_user_query', oracle)
+    observed = measure_query('repository_post_backup_user_query', c['base'])
+    if not math.isclose(observed['sum'], expected['sum']):
+        raise AssertionError('source rows changed after backup')
     return phases
+
+
 def size_bytes(value):
     m = re.fullmatch(r"([1-9][0-9]*)(B|KiB|MiB|GiB|KB|MB|GB)", value)
     if not m:
@@ -589,12 +535,6 @@ def run_variant(label, rows, cache, small_bytes, large_bytes, result, storage_ty
                 db_init.main()
 
         phase("schema_initialization", "nonquery", initialize)
-        # Same key as the first real CAN fixture row; on-demand replay replaces it.
-        sql("INSERT INTO vehicle_signal(event_time,vehicle,path,source,event_id,"
-            "decode_epoch,value_num,unit,source_field,quality) VALUES "
-            "('2026-01-02 00:00:00','proof-car','Vehicle.Speed','can',"
-            "'proof-0-0','proof-epoch',1,'km/h','Speed','valid')")
-        sql("ADMIN flush_table('vehicle_signal')")
         native_before = b.compaction_metrics(base, auth)
         for cycle in range(4):
             phase("ingest_flush_%d" % cycle, "nonquery",
@@ -668,7 +608,7 @@ def run_variant(label, rows, cache, small_bytes, large_bytes, result, storage_ty
                  restore_costs=restore_costs,
                  snap_port=snap_port, creds=creds, evidence=evidence, phase=phase,
                  storage_type="S3", rows=rows))
-        result["repository_paths_kind"] = "explicit_analytics_and_offline_backup"
+        result["repository_paths_kind"] = "offline_backup"
         result["meter_final"] = b.snap_get(snap_port)
         result["error_gate"] = b.validate_meter_errors(result["meter_final"])
         result["status"] = "success"
@@ -1278,7 +1218,7 @@ def run_variant(label, rows, cache, small_bytes, large_bytes, result, storage_ty
                      tmp=tmp, project=project, summary_report=result["summary_cases"],
                      mirror_fault=mirror_fault),
                 restart=reset, grpc_url="grpc://127.0.0.1:" + env["GREPTIME_GRPC_PORT"])
-            result["local_input_cases"]["all_summary_families"] = {"proven": True}
+            result["local_input_cases"]["ai_and_log_summaries"] = {"proven": True}
             result["local_input_cases"]["physical_bounds"] = phase(
                 "local_physical_bound", "measurement_nonquery", physical_bound)
         phase("post_boundary_gc_observation", "measurement_nonquery", physical_inventory)
@@ -1571,7 +1511,7 @@ def main(argv=None):
            "limits": ["Finite local fixture, not a production zero-egress guarantee.",
                       "Analytics scans are non-user reads, never labelled user queries.",
                       "Offline cache loss and small-cache eviction are explicit boundaries.",
-                      "Actual repository CAN coordinator and offline backup execute against the same owned MinIO.",
+                      "The repository offline backup runs against the owned MinIO.",
                       "All response body bytes (including LIST/errors) exclude HTTP headers; cumulative class totals reconcile."]}
     doc["limits"].append("File mode uses explicit verified off-host archive upload; the production File backup CLI remains local-only.")
     doc["limits"].append("Remote-only disaster recovery necessarily downloads the archive and is measured separately.")

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure real backup/retention/restore, RAW and CAN code on identical fixtures.
+"""Measure real backup/retention/restore and CAN backup code on identical fixtures.
 
 The default S3 model measures calls and consumed bytes; --endpoint uses an owned
 real bucket prefix. Restore oracle GETs are outside backup costs. Missing source
@@ -30,7 +30,7 @@ _S3_METER = importlib.util.module_from_spec(_METER_SPEC)
 _METER_SPEC.loader.exec_module(_S3_METER)
 SCHEMA = "storage-cost-measurements/1"
 CASE_IDS = ("repeated-identical", "repeated-identical-2", "small-change", "large-change")
-AUX_IDS = ("raw_fresh", "raw_replay", "can_small", "can_big")
+AUX_IDS = ("can_small", "can_big")
 OPS = ("lists", "heads", "gets", "puts", "copies", "deletes")
 RETENTION_API = ("retention_settings", "retention_plan", "cmd_retention", "remote_generations")
 _FROZEN_NS = 1783987200000000000
@@ -83,8 +83,7 @@ def implementation(root):
     try:
         # Namespace packages otherwise merge baseline/current search paths,
         # silently borrowing current helpers when a baseline file is absent.
-        for name in ("scripts", "scripts.storage", "scripts.database",
-                     "scripts.vehicle", "scripts.vehicle.raw"):
+        for name in ("scripts", "scripts.storage", "scripts.database"):
             directory = os.path.join(root, *name.split("."))
             if not os.path.isdir(directory):
                 raise FileNotFoundError("required implementation package: " + name)
@@ -95,13 +94,11 @@ def implementation(root):
                 parent, attr = name.rsplit(".", 1)
                 setattr(sys.modules[parent], attr, package)
         modules = tuple(importlib.import_module(name) for name in
-                        ("scripts.storage.backup", "scripts.storage.can_backup",
-                         "scripts.vehicle.raw.raw_upload"))
-        bk, can, raw = modules
+                        ("scripts.storage.backup", "scripts.storage.can_backup"))
+        bk, can = modules
         for module, names in ((bk, ("LABELS", "cmd_backup", "cmd_restore", "make_s3_client",
                                    "remote_complete_ids", "fetch_complete")),
-                              (can, ("cmd_backup", "bk")),
-                              (raw, ("run_once", "pending", "_M", "_MLOCK"))):
+                              (can, ("cmd_backup", "bk"))):
             for name in names:
                 if not hasattr(module, name):
                     raise AttributeError("required implementation API: "
@@ -121,7 +118,7 @@ def implementation(root):
 def with_env(env):
     saved = dict(os.environ)
     for name in list(os.environ):
-        if name.startswith(("BACKUP_", "CAN_", "RAW_", "S3_", "GREPTIME_")):
+        if name.startswith(("BACKUP_", "CAN_", "S3_", "GREPTIME_")):
             del os.environ[name]
     os.environ.update({k: v for k, v in env.items() if not k.startswith("_")})
     try:
@@ -745,92 +742,16 @@ def run_can_backup(can, bk, client, env, label, bucket, prefix, seed, n_chunks, 
         return measured_case(measured, label, before, after, sum(sizes), len(sizes))
 
 
-def make_raw_triple(spool, stem, mf4_size=2 << 20, ingress_lines=4):
-    import gzip
-    os.makedirs(os.path.join(spool, "sealed"))
-    os.makedirs(os.path.join(spool, "closed"))
-    mf4 = det("raw/" + stem, mf4_size)
-    lines = b"".join(b'{"seq":%d,"v":%d}\n' % (i, i) for i in range(ingress_lines))
-    sidecar = gzip.compress(lines, mtime=0)
-    blobs = {"sealed/" + stem + ".mf4": mf4,
-             "sealed/" + stem + ".ingress.jsonl.gz": sidecar,
-             "closed/" + stem + ".jsonl": lines}
-    manifest = {"mf4_sha256": hashlib.sha256(mf4).hexdigest(),
-                "ingress_sha256": hashlib.sha256(lines).hexdigest(),
-                "ingress_sidecar_sha256": hashlib.sha256(sidecar).hexdigest()}
-    manifest_rel = "sealed/" + stem + ".mf4.manifest.json"
-    blobs[manifest_rel] = json.dumps(manifest, sort_keys=True).encode()
-    for rel, blob in blobs.items():
-        with open(os.path.join(spool, rel), "wb") as out:
-            out.write(blob)
-    freeze_mtimes(spool)
-    return hashlib.sha256(blobs[manifest_rel]).hexdigest()
-
-
-def run_raw_once(raw, client, bucket, spool, vehicle, label, fresh=True):
-    triples = raw.pending(spool)
-    if len(triples) != 1:
-        raise AssertionError("fixture must have exactly one pending RAW triple")
-    paths = triples[0][:3]
-    input_bytes = sum(os.path.getsize(path) for path in paths)
-    original = hash_tree(spool)
-    prefix = "raw/vehicle/" + vehicle + "/"
-    before = listed_sizes(client, bucket, prefix)
-    mark = client.mark()
-    with raw._MLOCK:
-        ack_before, failed_before = raw._M["uploaded_files"], raw._M["failed"]
-    unlink = os.unlink
-
-    def keep_fixture(path, *args, **kw):
-        # Fixture-only GC disable: real ACK and final local validation still
-        # run, but the exact sealed triple + closed JSONL survive crash replay.
-        if os.path.commonpath((os.path.abspath(path), spool)) != spool:
-            return unlink(path, *args, **kw)
-
-    with patch.object(raw.os, "unlink", keep_fixture), patch.object(time, "sleep", lambda _: None):
-        processed = raw.run_once(client, bucket, spool, vehicle, 1)
-    measured = client.io_since(mark)
-    with raw._MLOCK:
-        acknowledged = raw._M["uploaded_files"] - ack_before
-        failures = raw._M["failed"] - failed_before
-    if processed != 1 or acknowledged != 1 or failures != 0:
-        raise AssertionError(label + ": RAW triple was not acknowledged")
-    if hash_tree(spool) != original:
-        raise AssertionError(label + ": fixture GC/corruption changed local files")
-    after = listed_sizes(client, bucket, prefix)
-    out = measured_case(measured, label, before, after, input_bytes, len(paths))
-    out.update(triples_seen=processed, acknowledged=acknowledged, replay=not fresh, locals_validated=True)
-    triple_puts = sum(op == "puts" and key.startswith(prefix)
-                      for op, key, _ in client._log[mark[1]:])
-    if fresh:
-        if triple_puts != 3 or len(after) != 3 or out["new_remote_bytes"] != input_bytes:
-            raise AssertionError("fresh RAW must upload exactly the immutable triple")
-    elif triple_puts != 0 or out["new_remote_bytes"] != 0:
-        raise AssertionError("RAW replay must add no triple PUTs or remote bytes")
-    return out
-
-
-def raw_vehicle(case_prefix):
-    return "bench-" + hashlib.sha256(case_prefix.encode()).hexdigest()[:32]
-
-
-def bench_raw_can(bk, can, raw, client, bucket, case_prefix, env):
-    with tempfile.TemporaryDirectory(prefix="bench-raw-") as spool:
-        make_raw_triple(spool, "20261014T000000Z-seg")
-        vehicle = raw_vehicle(case_prefix)
-        fresh = run_raw_once(raw, client, bucket, spool, vehicle, "raw_fresh", True)
-        replay = run_raw_once(raw, client, bucket, spool, vehicle, "raw_replay", False)
-        if (fresh["input_bytes"], fresh["input_objects"]) != (replay["input_bytes"], replay["input_objects"]):
-            raise AssertionError("RAW replay input changed")
+def bench_can(bk, can, client, bucket, case_prefix, env):
     prefix = case_prefix + "can-backups/"
     small = run_can_backup(can, bk, client, env, "can_small", bucket, prefix, "small", 2, 256)
     big = run_can_backup(can, bk, client, env, "can_big", bucket, prefix, "big", 64, 65536)
     if big["input_bytes"] <= small["input_bytes"]:
         raise AssertionError("CAN big fixture must contain more actual source bytes")
-    return dict(raw_fresh=fresh, raw_replay=replay, can_small=small, can_big=big)
+    return dict(can_small=small, can_big=big)
 
 
-def bench_impl(bk, can, raw, client, bucket, case_prefix, env, small_n, large_count, tag):
+def bench_impl(bk, can, client, bucket, case_prefix, env, small_n, large_count, tag):
     live_prefix, backup_prefix = case_prefix + "live/", case_prefix + "backups/"
     cases, backups, roots = [], {}, []
     scenarios = ((CASE_IDS[0], b"", 0), (CASE_IDS[1], b"", 0),
@@ -873,7 +794,7 @@ def bench_impl(bk, can, raw, client, bucket, case_prefix, env, small_n, large_co
             oracle = {"fresh_restore_hash": True, "restores": restores,
                       "get_bytes": sum(r["oracle_get_bytes"] for r in restores),
                       "gets": sum(r["oracle_gets"] for r in restores)}
-            auxiliary = bench_raw_can(bk, can, raw, client, bucket, case_prefix, env)
+            auxiliary = bench_can(bk, can, client, bucket, case_prefix, env)
             return {"cases": cases, "retention_dry_run": dry, "retention_enforced": enforced,
                     "oracle": oracle, "auxiliary": auxiliary}
         finally:
@@ -921,7 +842,7 @@ def compare_implementations(before, current):
 
 
 def cleanup_owned(client, bucket, prefixes):
-    """Remove and verify only exact owned backup and RAW vehicle prefixes."""
+    """Remove and verify only exact owned benchmark prefixes."""
     for prefix in prefixes:
         keys = sorted(listed_sizes(client, bucket, prefix))
         for start in range(0, len(keys), 1000):
@@ -996,10 +917,9 @@ def collect(args):
                 continue
             phase = tag + " measurement"
             prefix = root_prefix + tag + "/"
-            raw_prefix = "raw/vehicle/" + raw_vehicle(prefix) + "/"
-            owned.append((clients[index], [prefix, raw_prefix]))
-            with implementation(root) as (bk, can, raw):
-                doc[tag] = bench_impl(bk, can, raw, clients[index], args.bucket, prefix,
+            owned.append((clients[index], [prefix]))
+            with implementation(root) as (bk, can):
+                doc[tag] = bench_impl(bk, can, clients[index], args.bucket, prefix,
                                       env, args.small_kb * 1024, args.large_count, tag)
         doc["baseline_available"] = "before" in doc
         if doc["baseline_available"]:

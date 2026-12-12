@@ -70,6 +70,25 @@ def minimum_floor_scenario():
 
 
 class StorageCostBudgetTest(unittest.TestCase):
+    def test_legacy_budget_preserves_active_limits(self):
+        legacy = policy()
+        legacy["$schema"] = "storage-cost-budget/1"
+        legacy["absolute"]["raw_readback_ratio_max"] = 0.05
+        legacy["monthly"].update(raw_gib_per_month=200, raw_input_objects_per_month=12000,
+                                 raw_retention_months=1, raw_replays_per_upload=1)
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "baseline.json"
+            path.write_text(json.dumps(legacy))
+            baseline = checker.load_policy(path)
+            self.assertEqual(baseline, policy())
+            candidate = policy()
+            candidate["absolute"]["backup_read_ratio_max"] = 0.9
+            self.assertTrue(checker.compare_policy(candidate, baseline))
+            del legacy["monthly"]["storage_gib"]
+            path.write_text(json.dumps(legacy))
+            with self.assertRaises(ValueError):
+                checker.load_policy(path)
+
     def test_actual_collector_self_comparison_passes(self):
         meas, budget = measurements(), policy()
         result = checker.check_measurements(meas, budget, budget)
@@ -101,16 +120,6 @@ class StorageCostBudgetTest(unittest.TestCase):
         result = checker.check_measurements(meas, policy())
         assert math.isclose(result["monthly"]["egress_gib"], 9648, rel_tol=1e-12)
         assert result["status"] == "fail"
-
-
-    def test_raw_full_get_projects_200_gib_from_unique_upload_bytes(self):
-        meas = measurements()
-        raw = meas["current"]["auxiliary"]["raw_fresh"]
-        set_bytes(raw, "get", raw["input_bytes"])
-        result = checker.check_measurements(meas, policy())
-        assert result["monthly"]["raw_get_bytes"] == 200 * checker.GIB
-        assert result["status"] == "fail"
-        assert any("raw_fresh read ratio" in failure for failure in result["failures"])
 
 
     def test_can_bulk_get_is_checked_against_can_not_backup_input(self):
@@ -234,10 +243,10 @@ class StorageCostBudgetTest(unittest.TestCase):
         assert math.isclose(after["request_cost_usd"], sum(after["requests"].values()) / 1000 * 0.001)
 
 
-    def test_missing_cases_raw_can_oracles_baseline_and_zero_inputs_fail(self):
+    def test_missing_cases_can_oracles_baseline_and_zero_inputs_fail(self):
         changes = [lambda m: m["current"]["cases"].pop(),
                    lambda m: m["before"]["cases"].pop(),
-                   lambda m: m["current"]["auxiliary"].pop("raw_fresh"),
+                   lambda m: m["current"]["auxiliary"].pop("can_small"),
                    lambda m: m["before"]["auxiliary"].pop("can_big"),
                    lambda m: m["current"].pop("oracle"),
                    lambda m: m.pop("before"),
@@ -245,7 +254,7 @@ class StorageCostBudgetTest(unittest.TestCase):
                    lambda m: m["comparison"].pop("role_hashes_match"),
                    lambda m: m["comparison"].pop("scenarios"),
                    lambda m: m["current"]["retention_enforced"].update(remaining=["newest"]),
-                   lambda m: m["current"]["auxiliary"]["raw_fresh"].update(input_bytes=0),
+                   lambda m: m["current"]["auxiliary"]["can_small"].update(input_bytes=0),
                    lambda m: m["current"]["cases"][0].update(live_objects=0)]
         for change in changes:
             meas = measurements()
@@ -257,7 +266,7 @@ class StorageCostBudgetTest(unittest.TestCase):
     def test_nan_boolean_and_nested_io_inconsistency_fail(self):
         for value in (float("nan"), float("inf"), True, -1):
             meas = measurements()
-            meas["current"]["auxiliary"]["raw_fresh"]["get_bytes"] = value
+            meas["current"]["auxiliary"]["can_small"]["get_bytes"] = value
             assert checker.check_measurements(meas, policy())["status"] == "fail"
             budget = policy()
             budget["monthly"]["egress_usd_per_gb"] = value
@@ -286,7 +295,6 @@ class StorageCostBudgetTest(unittest.TestCase):
         for section, key, value in (("absolute", "backup_read_ratio_max", 0.9),
                                     ("baseline", "control_noise_allowance_bytes", 9999999),
                                     ("monthly", "storage_gib", 1),
-                                    ("monthly", "raw_gib_per_month", 1),
                                     ("monthly", "free_egress_multiplier", 4),
                                     ("monthly", "allowance_storage_gib", 2400),
                                     ("monthly", "egress_usd_per_gb", 0),

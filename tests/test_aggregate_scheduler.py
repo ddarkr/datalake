@@ -15,33 +15,29 @@ CFG = {"interval_s": 300}
 
 
 class PassFailureContainmentTest(unittest.TestCase):
-    def test_history_failure_isolates_section_and_recovers(self):
+    def test_ai_failure_isolates_logs_and_recovers(self):
         with tempfile.TemporaryDirectory() as directory:
             path = directory + "/aggregate-status.json"
             agg.write_status({"last_success_timestamp_seconds": 50.0}, path)
-            with contextlib.ExitStack() as stack:
-                stack.enter_context(patch.object(agg.time, "time", return_value=100.0))
-                stack.enter_context(patch.object(
-                    agg, "vehicle_history_section", side_effect=agg.SqlError("timeout")))
-                independent = [stack.enter_context(patch.object(agg, name, return_value=1))
-                               for name in ("ai_section", "log_section", "home_section",
-                                            "vehicle_section", "trip_section", "battery_section")]
+            with patch.object(agg.time, "time", return_value=100.0), \
+                    patch.object(agg, "ai_section", side_effect=agg.SqlError("timeout")), \
+                    patch.object(agg, "log_section", return_value=1) as logs:
                 counts, failed = agg.run_pass(CTX, CFG, path)
-                self.assertEqual(set(counts), {"ai", "logs", "home", "vehicle",
-                                               "trip_charge", "battery"})
-                for fn in independent:
-                    fn.assert_called_once()
-            self.assertEqual(failed, ["vehicle_history"])
+                self.assertEqual(counts, {"logs": 1})
+                logs.assert_called_once_with(CTX, CFG)
+            self.assertEqual(failed, ["ai"])
             bad = agg.read_status(path)
             self.assertEqual(bad["success"], 0)
             self.assertEqual(bad["running"], 0)
             self.assertEqual(bad["last_success_timestamp_seconds"], 50.0)
             with patch.object(agg.time, "time", return_value=200.0), \
-                    patch.object(agg, "run_all", return_value=(
-                        {"vehicle": 2}, [], {"vehicle": 0.1})):
+                    patch.object(agg, "ai_section", return_value=2), \
+                    patch.object(agg, "log_section", return_value=1):
                 _, failed = agg.run_pass(CTX, CFG, path)
             self.assertEqual(failed, [])
             good = agg.read_status(path)
+            self.assertEqual(good["section_counts"], {"ai": 2, "logs": 1})
+            self.assertEqual(set(good["section_durations_seconds"]), {"ai", "logs"})
             self.assertEqual(good["last_success_timestamp_seconds"], 200.0)
             self.assertEqual(good["last_failure_timestamp_seconds"], 100.0)
 
@@ -69,11 +65,8 @@ class CadenceTest(unittest.TestCase):
                                          return_value=cfg))
         stack.enter_context(patch.object(agg, "request_sql",
                                          return_value=None))
-        for name in ("ai_section", "log_section", "vehicle_section",
-                     "trip_section", "vehicle_history_section",
-                     "home_section", "battery_section"):
-            stack.enter_context(patch.object(agg, name, return_value=1))
-        stack.enter_context(patch.object(agg, "vehicle_history_section",
+        stack.enter_context(patch.object(agg, "ai_section", return_value=1))
+        stack.enter_context(patch.object(agg, "log_section",
                                          side_effect=distinct))
         stack.enter_context(patch.object(agg.run_pass, "__defaults__",
                                          (path,)))
@@ -103,7 +96,7 @@ class CadenceTest(unittest.TestCase):
                 if calls[0] == 1:
                     raise agg.SqlError("boom")
                 agg.STOP = True
-                return []
+                return 1
 
             agg.STOP = False
             try:
@@ -134,7 +127,7 @@ class CadenceTest(unittest.TestCase):
                 calls[0] += 1
                 if calls[0] >= 2:
                     agg.STOP = True
-                return []
+                return 1
 
             slowed = [False]
 
@@ -166,14 +159,9 @@ class RunOnceTest(unittest.TestCase):
             path = directory + "/aggregate-status.json"
             with patch.object(agg, "load_cfg", return_value=cfg), \
                     patch.object(agg, "request_sql", return_value=None), \
-                    patch.object(agg, "vehicle_history_section",
+                    patch.object(agg, "ai_section",
                                  side_effect=agg.SqlError("timeout")), \
-                    patch.object(agg, "vehicle_section", return_value=1), \
-                    patch.object(agg, "trip_section", return_value=1), \
-                    patch.object(agg, "battery_section", return_value=1), \
-                    patch.object(agg, "ai_section", return_value=1), \
                     patch.object(agg, "log_section", return_value=1), \
-                    patch.object(agg, "home_section", return_value=1), \
                     patch.object(agg.run_pass, "__defaults__", (path,)), \
                     patch.object(agg.startup_failure, "__defaults__",
                                  (path,)), \
@@ -182,9 +170,8 @@ class RunOnceTest(unittest.TestCase):
                 self.assertEqual(agg.main(), 3)
             status = agg.read_status(path)
             self.assertEqual(status["success"], 0)
-            self.assertEqual(status["failed_sections"], ["vehicle_history"])
-            self.assertEqual(set(status["section_counts"]),
-                             {"ai", "logs", "home", "vehicle", "trip_charge", "battery"})
+            self.assertEqual(status["failed_sections"], ["ai"])
+            self.assertEqual(status["section_counts"], {"logs": 1})
             self.assertEqual(status["last_failure_timestamp_seconds"], 500.0)
 
     def test_successful_pass_exits_zero(self):
@@ -196,12 +183,6 @@ class RunOnceTest(unittest.TestCase):
                     patch.object(agg, "request_sql", return_value=None), \
                     patch.object(agg, "ai_section", return_value=1), \
                     patch.object(agg, "log_section", return_value=1), \
-                    patch.object(agg, "vehicle_section", return_value=1), \
-                    patch.object(agg, "trip_section", return_value=1), \
-                    patch.object(agg, "vehicle_history_section",
-                                 return_value=1), \
-                    patch.object(agg, "home_section", return_value=1), \
-                    patch.object(agg, "battery_section", return_value=1), \
                     patch.object(agg.run_pass, "__defaults__", (path,)), \
                     patch.object(agg.startup_failure, "__defaults__",
                                  (path,)), \
@@ -211,6 +192,7 @@ class RunOnceTest(unittest.TestCase):
             status = agg.read_status(path)
             self.assertEqual(status["success"], 1)
             self.assertEqual(status["failed_sections"], [])
+            self.assertEqual(status["section_counts"], {"ai": 1, "logs": 1})
 
 
 if __name__ == "__main__":

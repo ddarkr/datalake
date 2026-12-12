@@ -24,8 +24,7 @@ if str(ROOT) not in sys.path:
 DEFAULT_STATE = Path(tempfile.gettempdir()) / f"doda-datalake-demo-{os.getuid()}"
 MARKER = "private_content_smoke_do_not_store"
 TABLES = ("opentelemetry_traces", "opentelemetry_logs", "vehicle_signal",
-          "ai_session_summary", "ai_daily_summary", "ai_activity_daily", "vehicle_agg",
-          "vehicle_analysis", "trip_summary", "charge_session")
+          "ai_session_summary", "ai_daily_summary", "ai_activity_daily")
 SUMMARY_SQL = ("SELECT session_id, input_tokens, output_tokens, cost_usd, "
                "cost_estimated_usd, llm_spans FROM ai_session_summary "
                "WHERE session_id LIKE 'demo-%' ORDER BY session_id")
@@ -193,10 +192,6 @@ def start(directory, storage="File"):
              "otlp_password": secrets.token_hex(24), "grafana_user": "demo",
              "grafana_password": secrets.token_hex(24), "storage": storage}
     save_state(state)  # failed start remains stoppable
-    calibration = {field: {"vehicle": "demo-car", "source": "fleet", "decode_epoch": "fleet-v1",
-                           "declared_domain": "synthetic-demo", "version": "demo-1", "unit": unit,
-                           "unit_scale": 1, "unit_offset": 0}
-                   for field, unit in (("PackVoltage", "V"), ("PackCurrent", "A"))}
     env = {"GREPTIME_STORAGE_TYPE": "File", "GREPTIME_DB": "datalake", "GREPTIME_USER": state["db_user"],
            "GREPTIME_PASSWORD": state["db_password"], "OTLP_USER": state["otlp_user"],
            "OTLP_PASSWORD": state["otlp_password"], "GF_ADMIN_USER": state["grafana_user"],
@@ -204,9 +199,7 @@ def start(directory, storage="File"):
            "GREPTIME_PAGE_CACHE_SIZE": "128MB", "GREPTIME_WRITE_BUFFER_SIZE": "64MB",
            "GREPTIME_AUTO_FLUSH_INTERVAL": "30s", "OTLP_BATCH_MIN_SIZE": "1",
            "OTLP_BATCH_MAX_SIZE": "10", "OTLP_BATCH_FLUSH_TIMEOUT": "1s",
-           "STORAGE_METRICS_INTERVAL_SEC": "10", "INFRA_SCRAPE_INTERVAL": "15s",
-           "BATTERY_ANALYSIS_CONFIG_JSON": json.dumps({"energy": {"current_sign": "positive_charge",
-                                                                   "field_calibration": calibration}})}
+           "STORAGE_METRICS_INTERVAL_SEC": "10", "INFRA_SCRAPE_INTERVAL": "15s"}
     if storage == "S3":
         from tools import benchmark_background_services as background
         background.configure(state, env)
@@ -227,17 +220,14 @@ def start(directory, storage="File"):
     wire = {"image": env.get("PYTHON_IMAGE", "python:3.12.8-slim-bookworm"), "profiles": ["server"],
             "command": ["sh", "-ec", "pip install --disable-pip-version-check --no-cache-dir opentelemetry-proto==1.39.1 && python /demo/demo.py _wire"],
             "ports": ["127.0.0.1::18144"], "environment": env | {"GREPTIME_HTTP_URL": "http://greptimedb:4000", "OTLP_HTTP_URL": "http://alloy:4318"},
-            "volumes": [f"{ROOT / 'tools/demo.py'}:/demo/demo.py:ro", f"{ROOT / 'tests/test_privacy.py'}:/demo/test_privacy.py:ro",
-                        f"{ROOT / 'scripts/ingest/fleet_recorder.py'}:/demo/scripts/ingest/fleet_recorder.py:ro", "demo-fixtures:/fixtures"],
+            "volumes": [f"{ROOT / 'tools/demo.py'}:/demo/demo.py:ro",
+                        f"{ROOT / 'tests/test_privacy.py'}:/demo/test_privacy.py:ro"],
             "restart": "unless-stopped"}
     # JSON mappings are YAML mappings; only native !override port tags need YAML text.
-    override += "  demo-wire: " + json.dumps(wire) + "\nvolumes:\n  demo-fixtures: {}\n"
-    # Storage observation must never mount an operator's external CAN archive.
-    override += ("  can-receiver-raw:\n"
-                 "    name: ${COMPOSE_PROJECT_NAME}_can-receiver-raw\n"
-                 "    external: false\n")
-    # Override even private bundles that inline their operator calibration.
-    override += "configs:\n  battery_analysis_json:\n    content: " + json.dumps(env["BATTERY_ANALYSIS_CONFIG_JSON"]) + "\n"
+    override += "  demo-wire: " + json.dumps(wire) + "\nvolumes:\n"
+    # Keep CAN volumes owned by the demo even when all profiles are included in cleanup.
+    for name in ("can-receiver-raw", "can-receiver-definitions"):
+        override += f"  {name}:\n    name: ${{COMPOSE_PROJECT_NAME}}_{name}\n    external: false\n"
     if storage == "S3":
         override = background.extend_override(state, env, override)
     private_write(directory / "override.yaml", override)
@@ -252,16 +242,15 @@ def start(directory, storage="File"):
     for session in ("demo-known", "demo-unknown", "demo-zero"):
         send_span(state, session)
         send_span(state, session)
-    compose(state, "exec", "-T", "demo-wire", "python", "/demo/demo.py", "_fleet")
     wait_for(lambda: summaries_ready(state), "deduplicated usage summaries")
     return state
 
 
-def grafana_query(state, query, from_ms, to_ms, fmt="table"):
+def grafana_query(state, query, from_ms, to_ms):
     result = request(state["grafana_url"] + "/api/ds/query",
                      json.dumps({"from": str(from_ms), "to": str(to_ms),
                                  "queries": [{"refId": "A", "datasource": {"type": "mysql", "uid": "greptime-mysql"},
-                                              "format": fmt, "rawQuery": True, "rawSql": query,
+                                              "format": "table", "rawQuery": True, "rawSql": query,
                                               "queryText": query}]}).encode(),
                      state["grafana_user"], state["grafana_password"])
     output = result.get("results", {}).get("A", {})
@@ -283,45 +272,6 @@ def grafana_check(state, rows):
     return observed
 
 
-def battery_dashboard_check(state):
-    window = sql(state, "SELECT window_start, window_end FROM vehicle_analysis WHERE vehicle = 'demo-car' "
-                 "AND source = 'fleet' AND decode_epoch = 'fleet-v1' "
-                 "AND window_start = (SELECT DATE_TRUNC('hour', MAX(event_time)) FROM vehicle_signal "
-                 "WHERE vehicle = 'demo-car' AND source = 'fleet' AND decode_epoch = 'fleet-v1') "
-                 "AND metric = 'battery.energy.latest_power_kw' ORDER BY computed_at DESC, revision DESC LIMIT 1")[0]
-    from_ms = window["window_start"] // 1_000_000 - 3_600_000
-    to_ms = (window["window_end"] + 1) // 1_000_000 + 60_000
-    checked = []
-    for uid in ("datalake-vehicle-overview", "datalake-vehicle-drives",
-                "datalake-vehicle-charging", "datalake-vehicle-battery"):
-        dashboard = request(state["grafana_url"] + "/api/dashboards/uid/" + uid,
-                            user=state["grafana_user"], password=state["grafana_password"])["dashboard"]
-        pending = list(dashboard["panels"])
-        while pending:
-            panel = pending.pop()
-            pending.extend(panel.get("panels", []))
-            for target in panel.get("targets", []):
-                query = target.get("rawSql", "")
-                if "AND `metric` = 'battery.energy.latest_power_kw'" in query:
-                    expected = -40
-                elif "AND `metric` = 'battery.energy.latest_pack_voltage_v'" in query:
-                    expected = 400
-                else:
-                    continue
-                for variable, value in (("vehicle", "'demo-car'"), ("vehicle_ids", "'demo-car'"), ("source", "''"), ("epoch", "''")):
-                    query = query.replace("${" + variable + ":sqlstring}", value)
-                rows = grafana_query(state, query, from_ms, to_ms, target.get("format", "table"))
-                values = ([row["reading"] for row in rows] if panel["type"] == "stat" else
-                          [value for row in rows for field, value in row.items() if field.lower() != "time"])
-                assert values == [expected], (uid, panel["id"], rows)
-                if panel["type"] == "stat":
-                    stale = grafana_query(state, query, from_ms, to_ms + 3_600_000)
-                    assert [row["reading"] for row in stale] == [None], (uid, panel["id"], stale)
-                checked.append({"dashboard": uid, "panel": panel["id"], "value": expected})
-    assert len(checked) == 8, checked
-    return {"from_ms": from_ms, "to_ms": to_ms, "panels": checked}
-
-
 def snapshot(state, restore=False):
     tables = TABLES + tuple(value for row in sql(state, "SHOW TABLES", restore=restore)
                            for value in row.values() if isinstance(value, str) and "token" in value)
@@ -335,7 +285,7 @@ def restore_check(state):
     private_write(Path(state["directory"]) / "expected.json", json.dumps(expected, sort_keys=True))
     if state.get("storage") == "S3":
         services = compose(state, "ps", "--services", "--status", "running", capture=True).splitlines()
-        compose(state, "stop", *(service for service in services if service not in ("minio", "s3meter", "rawmeter")))
+        compose(state, "stop", *(service for service in services if service not in ("minio", "s3meter")))
     else:
         compose(state, "stop")
     compose(state, "run", "--rm", "-e", "BACKUP_OFFLINE_CONFIRMED=1", "backup", "backup")
@@ -354,23 +304,6 @@ def restore_check(state):
         discover(state)
         wait_for(lambda: sql(state, "SELECT 1"), "original demo restart")
     return {table: len(rows) for table, rows in expected.items()}
-
-
-def calibrated_battery(state):
-    # Check the fixture's observed hour, not unrelated empty-window reasons.
-    # Rank before inspecting values: a newer failure must invalidate success.
-    rows = sql(state, "WITH ranked AS (SELECT metric, value, unit, "
-               "ROW_NUMBER() OVER (PARTITION BY metric ORDER BY computed_at DESC, revision DESC) AS rank "
-               "FROM vehicle_analysis WHERE vehicle = 'demo-car' "
-               "AND source = 'fleet' AND decode_epoch = 'fleet-v1' "
-               "AND window_start = (SELECT DATE_TRUNC('hour', MAX(event_time)) FROM vehicle_signal "
-               "WHERE vehicle = 'demo-car' AND source = 'fleet' AND decode_epoch = 'fleet-v1') "
-               "AND metric IN ('battery.energy.latest_power_kw', 'battery.energy.latest_pack_voltage_v')) "
-               "SELECT metric, value, unit FROM ranked WHERE rank = 1")
-    expected = {"battery.energy.latest_power_kw": (-40, "kW"),
-                "battery.energy.latest_pack_voltage_v": (400, "V")}
-    observed = {row["metric"]: (row["value"], row["unit"]) for row in rows}
-    return rows if observed == expected else False
 
 
 def check(state):
@@ -397,15 +330,7 @@ def check(state):
         save_state(state)
     compose(state, "exec", "-T", "demo-wire", "python", "/demo/demo.py", "_privacy")
     rows = wait_for(lambda: summaries_ready(state, queued=True), "usage summary")
-    fleet_rows = sql(state, "SELECT source_field, value_num, unit, quality FROM vehicle_signal WHERE vehicle = 'demo-car'")
-    assert len(fleet_rows) == 180, fleet_rows
-    values = {"Soc": 59, "PackVoltage": 400, "PackCurrent": -100}
-    assert all(row["value_num"] == values[row["source_field"]] for row in fleet_rows), fleet_rows
-    assert all(row["unit"] is None and row["quality"] == "unit_unverified"
-               for row in fleet_rows if row["source_field"] in ("PackVoltage", "PackCurrent"))
-    battery = wait_for(lambda: calibrated_battery(state), "scoped calibrated sealed-hour V/I")
     grafana_rows = grafana_check(state, rows)
-    battery_panels = battery_dashboard_check(state)
     raw = sql(state, "SELECT * FROM opentelemetry_traces")
     assert MARKER not in json.dumps(raw), "privacy marker in DB"
     evidence = request(state["wire_url"] + "/evidence")
@@ -413,7 +338,6 @@ def check(state):
         assert all(MARKER.encode() not in base64.b64decode(body) for body in bodies), signal
     restored = restore_check(state)
     state["last_check"] = {"dedup": rows, "grafana_query": grafana_rows, "restore_exact_rows": restored,
-                           "calibrated_battery": battery, "battery_panels": battery_panels,
                            "privacy_wire_and_db": True, "queued_after_sigkill": True,
                            "checked_at": dt.datetime.now(dt.timezone.utc).isoformat()}
     save_state(state)
@@ -464,50 +388,16 @@ def container_mode(mode):
             return any(line.startswith("otelcol_exporter_queue_size{") and 'greptime_traces' in line
                        and float(line.rsplit(" ", 1)[-1]) > 0 for line in metrics.splitlines())
         wait_for(queued, "persistent Alloy trace queue", timeout=90)
-    elif mode == "_fleet":
-        from scripts.ingest import fleet_recorder as fleet
-        meta = dict.fromkeys(("target_vin", "vehicle_id", "vehicle_salt", "decode_epoch", "vss_version",
-                              "vehicle_firmware", "mapping_revision", "collector_version", "collector_id", "config_version"), "")
-        meta.update(target_vin="SYNTHETIC-DEMO-NOT-A-VEHICLE", vehicle_id="demo-car",
-                    decode_epoch="fleet-v1", collector_id="demo", collector_version="demo-1")
-        stats = fleet.default_stats()
-        conn = fleet.open_outbox("/fixtures/fleet.sqlite")
-        # Sealed previous hour, with paired V/I up to its final minute. No real vehicle identity.
-        end = int(time.time() // 3600) * 3600
-        count = 0
-        for minute in range(60):
-            timestamp = dt.datetime.fromtimestamp(end - 3600 + minute * 60, dt.timezone.utc).isoformat()
-            payload = {"vin": "SYNTHETIC-DEMO-NOT-A-VEHICLE", "createdAt": timestamp, "isResend": False,
-                       "data": [{"key": key, "value": {"doubleValue": value}} for key, value in
-                                (("Soc", 59), ("PackVoltage", 400), ("PackCurrent", -100))]}
-            topic, body = fleet.parse_zmq_frames([fleet.TOPIC_V.encode(), json.dumps(payload).encode()])
-            count += fleet.process_frame(conn, topic, body, meta, stats)
-        assert count == 180, stats
-        uploaded = 0
-        while True:
-            batch = fleet.upload_tick(conn, os.environ["GREPTIME_HTTP_URL"], os.environ["GREPTIME_DB"],
-                                      os.environ["GREPTIME_USER"], os.environ["GREPTIME_PASSWORD"], stats=stats)
-            uploaded += batch
-            if not batch:
-                break
-        assert uploaded == 180 and conn.execute("SELECT COUNT(*) FROM outbox").fetchone()[0] == 0
-        conn.close()
-        print("Fleet synthetic recorder/outbox/Greptime: 180 rows acknowledged")
 
 
 def regressions():
-    """Mandatory synthetic CAN/RAW checks: any skip is a CI failure."""
+    """Run the mandatory synthetic CAN receiver regressions."""
     import unittest
-    sys.path.insert(0, str(ROOT))
-    from tests import test_redecode
-    with tempfile.TemporaryDirectory(prefix="datalake-kuksa-") as work:
-        os.environ["KUKSA_SRC_DIR"] = test_redecode.ensure_kuksa_src(work)
-        suite = unittest.TestSuite()
-        for name in ("test_raw.py", "test_redecode.py", "test_can_validation.py"):
-            suite.addTests(unittest.defaultTestLoader.discover(str(ROOT / "tests"), pattern=name, top_level_dir=str(ROOT)))
-        result = unittest.TextTestRunner(verbosity=2).run(suite)
-        if not result.wasSuccessful() or result.skipped:
-            raise SystemExit(f"mandatory CAN/RAW regression failed or skipped: {result.skipped}")
+    suite = unittest.defaultTestLoader.loadTestsFromNames(("tests.test_can_decoder", "tests.test_can_otlp_wire",
+                                                         "tests.test_can_receiver"))
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    if not result.wasSuccessful() or result.skipped:
+        raise SystemExit(f"mandatory CAN receiver regression failed or skipped: {result.skipped}")
 
 
 def cleanup_owned(state):
@@ -543,7 +433,7 @@ def cleanup_owned(state):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("start", "status", "check", "stop", "regressions", "_wire", "_privacy", "_queue", "_fleet"))
+    parser.add_argument("command", choices=("start", "status", "check", "stop", "regressions", "_wire", "_privacy", "_queue"))
     parser.add_argument("--state", type=Path, default=DEFAULT_STATE)
     parser.add_argument("--storage", choices=("File", "S3"), default="File",
                         help="S3 runs isolated MinIO plus complete response-byte meters; never uses operator S3")

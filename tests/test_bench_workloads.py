@@ -11,11 +11,8 @@ from tools import bench_workloads as bench
 
 class BenchmarkWorkloads(unittest.TestCase):
     def test_versioned_golden_and_replay_parity(self):
-        expected = {
-            "can": "2146cd31b078ad44752c198a446371fc61c6597087aee57754e2d79c190a6702",
-            "fleet": "5dcedd46b0df692f3224adc90781a27993928133fa9adfe97a7682f8df27c3cf",
-            "vss": "d67f547ea6d71513e03f743777a5366b88f53ba664f8e1f21380ad3bb9585a4e",
-        }
+        can_digest = "2146cd31b078ad44752c198a446371fc61c6597087aee57754e2d79c190a6702"
+        self.assertEqual(bench.WORKLOADS, ("can", "ai"))
         self.assertEqual(bench.FIXTURE_VERSION, "synthetic-bench-v1")
         self.assertEqual(bench.FIXTURE_SEED, 1729)
         # A network attempt is a test failure, even if the app catches its error.
@@ -29,8 +26,8 @@ class BenchmarkWorkloads(unittest.TestCase):
                         self.assertEqual(result["units"], 5)
                         json.dumps(result, allow_nan=False)
                         results.append(result["golden"])
-                        if name in expected:
-                            self.assertEqual(result["golden"]["sha256"], expected[name])
+                        if name == "can":
+                            self.assertEqual(result["golden"]["sha256"], can_digest)
                             self.assertGreater(result["disk_pending_bytes"], 0)
                 self.assertEqual(results[0], results[1])
             connect.assert_not_called()
@@ -88,17 +85,6 @@ class BenchmarkWorkloads(unittest.TestCase):
         self.assertEqual(golden["daily"][0]["total"], 20)
         self.assertEqual(golden["daily"][0]["cost_unpriced_calls"], 4)
         self.assertIsNone(golden["daily"][0]["cost_estimated_usd"])
-
-    def test_fault_ack_replay_leaves_tombstones_not_pending_rows(self):
-        for name in ("fleet", "vss"):
-            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
-                bench.run_workload(name, 5, directory, fault=True)
-                conn = sqlite3.connect(Path(directory) / name / "outbox.sqlite3")
-                try:
-                    self.assertEqual(conn.execute("SELECT COUNT(*) FROM outbox").fetchone()[0], 0)
-                    self.assertEqual(conn.execute("SELECT COUNT(*) FROM seen_ids").fetchone()[0], 5)
-                finally:
-                    conn.close()
 
     def test_prepared_call_is_single_use_and_refuses_existing_data(self):
         with tempfile.TemporaryDirectory() as directory:

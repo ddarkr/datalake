@@ -308,78 +308,6 @@ def ddl_statements(otel_ttl):
   "connectivity" STRING NULL,
   PRIMARY KEY ("vehicle", "path", "source", "event_id", "decode_epoch")
 )"""))
-    # Observed events (NOT episodes: each row is one observed event; a
-    # derived episode links members via episode_id). event_id is
-    # writer-supplied stable identity (decode_epoch included when re-decoded,
-    # so a re-decode keeps history); body content is never stored, only
-    # whether a body was observed (body_redacted). Quality is per-event
-    # ('unknown_start' for missing-start warnings, 'invalid' or
-    # 'range_rejected' tombstones, NULL otherwise). All dashboard fields are
-    # flat typed columns; no JSON is needed to render them.
-    ddls.append(("vehicle_event", """CREATE TABLE IF NOT EXISTS "vehicle_event" (
-  "event_time" TIMESTAMP(9) NOT NULL TIME INDEX,
-  "vehicle" STRING NOT NULL,
-  "event_type" STRING NOT NULL,
-  "name" STRING NOT NULL,
-  "source" STRING NOT NULL,
-  "event_id" STRING NOT NULL,
-  "ingest_time" TIMESTAMP(9) NULL,
-  "envelope_id" STRING NULL,
-  "started_at" TIMESTAMP(9) NULL,
-  "ended_at" TIMESTAMP(9) NULL,
-  "duration_s" Float64 NULL,
-  "audience" STRING NULL,
-  "is_active" Boolean NULL,
-  "body_redacted" Boolean NULL,
-  "source_system" STRING NULL,
-  "decode_epoch" STRING NULL,
-  "collector_id" STRING NULL,
-  "episode_id" STRING NULL,
-  "quality" STRING NULL,
-  "config_version" STRING NULL,
-  "connectivity" STRING NULL,
-  PRIMARY KEY ("vehicle", "event_type", "name", "source", "event_id")
-)"""))
-    # Battery analysis output. "metric" is quoted: unquoted it is rejected
-    # by the Greptime parser as a reserved word. Default last_row merge
-    # makes reruns idempotent: same key + window_start overwrites (a failed
-    # run writes nothing, so stale values are never refreshed). A new
-    # revision keeps history alongside the old one. Writers must supply
-    # window_start (TIME INDEX is NOT NULL); unavailable rows carry the
-    # evidence/run time with value NULL. value_text carries text-only
-    # metrics (episodes/method descriptions); uncertainty_lower/upper bound
-    # them when actually computed. computed_at selects the authoritative
-    # latest revision downstream (Greptime PKs cannot express it).
-    ddls.append(("vehicle_analysis", """CREATE TABLE IF NOT EXISTS "vehicle_analysis" (
-  "window_start" TIMESTAMP(9) NOT NULL TIME INDEX,
-  "vehicle" STRING NOT NULL,
-  "metric" STRING NOT NULL,
-  "source" STRING NOT NULL,
-  "analysis_id" STRING NOT NULL,
-  "revision" STRING NOT NULL,
-  "value" Float64 NULL,
-  "value_text" STRING NULL,
-  "unit" STRING NULL,
-  "status" STRING NULL,
-  "reason" STRING NULL,
-  "window_end" TIMESTAMP(9) NULL,
-  "decode_epoch" STRING NULL,
-  "evidence_count" Int64 NULL,
-  "sample_count" Int64 NULL,
-  "coverage_ratio" Float64 NULL,
-  "algorithm_version" STRING NULL,
-  "calibration_version" STRING NULL,
-  "model_version" STRING NULL,
-  "uncertainty" Float64 NULL,
-  "uncertainty_lower" Float64 NULL,
-  "uncertainty_upper" Float64 NULL,
-  "computed_at" TIMESTAMP(9) NULL,
-  "quality" STRING NULL,
-  "config_version" STRING NULL,
-  "connectivity" STRING NULL,
-  "episode_id" STRING NULL,
-  PRIMARY KEY ("vehicle", "metric", "source", "analysis_id", "revision")
-)"""))
     # Derived AI summaries: no TTL so raw-data expiry never silently drops
     # long-term aggregates. Default last_row merge makes scheduled backfills
     # idempotent (same key + time overwrites).
@@ -448,93 +376,11 @@ def ddl_statements(otel_ttl):
   "error_count" Int64 NULL,
   PRIMARY KEY ("scope_name", "severity_text")
 )"""))
-    ddls.append(("vehicle_agg", """CREATE TABLE IF NOT EXISTS "vehicle_agg" (
-  "window_start" TIMESTAMP(9) NOT NULL TIME INDEX,
-  "resolution" STRING NOT NULL,
-  "vehicle" STRING NOT NULL,
-  "path" STRING NOT NULL,
-  "source" STRING NOT NULL,
-  "decode_epoch" STRING NOT NULL,
-  "source_field" STRING NULL,
-  "quality" STRING NULL,
-  "unit_key" STRING NULL,
-  "avg_value" Float64 NULL,
-  "min_value" Float64 NULL,
-  "max_value" Float64 NULL,
-  "sample_count" Int64 NULL,
-  "unit" STRING NULL,
-  "rollup_version" INT NULL,
-  PRIMARY KEY ("resolution", "vehicle", "path", "source", "decode_epoch",
-               "source_field", "quality", "unit_key")
-)"""))
-    # Trip = drive cycle on speed presence with a gap split; charge = energy
-    # gain while parked/charging. Tables are filled by aggregate.py only when
-    # the required VSS paths exist; otherwise they stay empty (never zero-
-    # filled) and dashboards fall back to raw vehicle_signal queries.
-    ddls.append(("trip_summary", """CREATE TABLE IF NOT EXISTS "trip_summary" (
-  "started_at" TIMESTAMP(9) NOT NULL TIME INDEX,
-  "trip_id" STRING NOT NULL,
-  "vehicle" STRING NOT NULL,
-  "source" STRING NOT NULL,
-  "decode_epoch" STRING NOT NULL,
-  "ended_at" TIMESTAMP(9) NULL,
-  "duration_s" Float64 NULL,
-  "distance_km" Float64 NULL,
-  "energy_kwh" Float64 NULL,
-  "avg_speed_kph" Float64 NULL,
-  "start_soc" Float64 NULL,
-  "end_soc" Float64 NULL,
-  PRIMARY KEY ("trip_id")
-)"""))
-    ddls.append(("charge_session", """CREATE TABLE IF NOT EXISTS "charge_session" (
-  "started_at" TIMESTAMP(9) NOT NULL TIME INDEX,
-  "session_id" STRING NOT NULL,
-  "vehicle" STRING NOT NULL,
-  "source" STRING NOT NULL,
-  "decode_epoch" STRING NOT NULL,
-  "ended_at" TIMESTAMP(9) NULL,
-  "duration_s" Float64 NULL,
-  "energy_added_kwh" Float64 NULL,
-  "start_soc" Float64 NULL,
-  "end_soc" Float64 NULL,
-  "avg_power_kw" Float64 NULL,
-  "max_power_kw" Float64 NULL,
-  PRIMARY KEY ("session_id")
-)"""))
-    ddls.append(("home_agg", """CREATE TABLE IF NOT EXISTS "home_agg" (
-  "window_start" TIMESTAMP(9) NOT NULL TIME INDEX,
-  "resolution" STRING NOT NULL,
-  "entity" STRING NOT NULL,
-  "source" STRING NOT NULL,
-  "avg_value" Float64 NULL,
-  "min_value" Float64 NULL,
-  "max_value" Float64 NULL,
-  "sample_count" Int64 NULL,
-  PRIMARY KEY ("resolution", "entity", "source")
-)"""))
-    # Telegraf adds numeric payload columns on first arrival. The protocol
-    # envelope exists from boot so an idle MQTT source stays query-safe.
-    ddls.append(("mqtt_consumer", """CREATE TABLE IF NOT EXISTS "mqtt_consumer" (
-  "greptime_timestamp" TIMESTAMP(9) NOT NULL TIME INDEX,
-  "host" STRING NULL,
-  "topic" STRING NULL,
-  PRIMARY KEY ("host", "topic")
-)"""))
     ddls.append(("raw_retention_watermark", """CREATE TABLE IF NOT EXISTS "raw_retention_watermark" (
   "day_start" TIMESTAMP(9) NOT NULL TIME INDEX,
   "source" STRING NOT NULL,
   "deleted_before" TIMESTAMP(9) NOT NULL,
   PRIMARY KEY ("source")
-)"""))
-    # Display/selection alias only: raw vehicle IDs stay the stored
-    # provenance in all signal/event/analysis rows. Mappings use a fixed
-    # mapped_at so re-mapping the same raw vehicle overwrites one row
-    # (default last_row merge, no TTL).
-    ddls.append(("vehicle_identity", """CREATE TABLE IF NOT EXISTS "vehicle_identity" (
-  "mapped_at" TIMESTAMP(9) NOT NULL TIME INDEX,
-  "vehicle" STRING NOT NULL,
-  "canonical_vehicle" STRING NOT NULL,
-  PRIMARY KEY ("vehicle")
 )"""))
     # CAN dirty-window notifications: one mutable row per hourly
     # (window_start, vehicle, source, decode_epoch). The receiver rewrites
@@ -549,21 +395,6 @@ def ddl_statements(otel_ttl):
   "decode_epoch" STRING NOT NULL,
   "generation" STRING NOT NULL,
   "received_at" TIMESTAMP(9) NOT NULL,
-  PRIMARY KEY ("vehicle", "source", "decode_epoch")
-)"""))
-    # Analytics checkpoint: a successfully processed dirty generation.
-    # Same generation skips work even after code/config revision changes.
-    # A newer mid-pass generation remains dirty. raw_fingerprint is kept
-    # for the existing NOT NULL schema and new commits store an empty value.
-    ddls.append(("vehicle_aggregate_checkpoint", """CREATE TABLE IF NOT EXISTS "vehicle_aggregate_checkpoint" (
-  "window_start" TIMESTAMP(9) NOT NULL TIME INDEX,
-  "vehicle" STRING NOT NULL,
-  "source" STRING NOT NULL,
-  "decode_epoch" STRING NOT NULL,
-  "applied_generation" STRING NOT NULL,
-  "config_revision" STRING NOT NULL,
-  "raw_fingerprint" STRING NOT NULL,
-  "committed_at" TIMESTAMP(9) NOT NULL,
   PRIMARY KEY ("vehicle", "source", "decode_epoch")
 )"""))
     # AI incremental checkpoint: one mutable row with scope='ai' (default
@@ -608,24 +439,6 @@ def alter_statements():
         ' "cost_unpriced_calls" Int64',
         'ALTER TABLE "ai_daily_summary" ADD COLUMN IF NOT EXISTS'
         ' "error_count" Int64',
-        'ALTER TABLE "vehicle_agg" ADD COLUMN IF NOT EXISTS'
-        ' "decode_epoch" STRING',
-        'ALTER TABLE "vehicle_agg" ADD COLUMN IF NOT EXISTS'
-        ' "source_field" STRING PRIMARY KEY',
-        'ALTER TABLE "vehicle_agg" ADD COLUMN IF NOT EXISTS'
-        ' "quality" STRING PRIMARY KEY',
-        'ALTER TABLE "vehicle_agg" ADD COLUMN IF NOT EXISTS'
-        ' "unit_key" STRING PRIMARY KEY',
-        'ALTER TABLE "vehicle_agg" ADD COLUMN IF NOT EXISTS'
-        ' "rollup_version" INT',
-        'ALTER TABLE "trip_summary" ADD COLUMN IF NOT EXISTS'
-        ' "source" STRING',
-        'ALTER TABLE "trip_summary" ADD COLUMN IF NOT EXISTS'
-        ' "decode_epoch" STRING',
-        'ALTER TABLE "charge_session" ADD COLUMN IF NOT EXISTS'
-        ' "source" STRING',
-        'ALTER TABLE "charge_session" ADD COLUMN IF NOT EXISTS'
-        ' "decode_epoch" STRING',
     ]
     for key, coltype in _PERFORMANCE_TRACE_COLUMNS:
         stmts.append('ALTER TABLE "opentelemetry_traces" ADD COLUMN IF NOT EXISTS'
@@ -647,25 +460,6 @@ def alter_statements():
     # ponytail: metadata only; build old SST indexes in an authorized maintenance run.
     stmts.append('ALTER TABLE "vehicle_signal" MODIFY COLUMN'
                  ' "source_field" SET INVERTED INDEX')
-    for name, coltype in (
-        ("episode_id", "STRING"),
-        ("quality", "STRING"),
-        ("config_version", "STRING"),
-        ("connectivity", "STRING"),
-    ):
-        stmts.append('ALTER TABLE "vehicle_event" ADD COLUMN IF NOT EXISTS'
-                     ' "' + name + '" ' + coltype)
-    for name, coltype in (
-        ("value_text", "STRING"),
-        ("uncertainty_lower", "Float64"),
-        ("uncertainty_upper", "Float64"),
-        ("computed_at", "TIMESTAMP(9)"),
-        ("quality", "STRING"),
-        ("config_version", "STRING"),
-        ("connectivity", "STRING"),
-    ):
-        stmts.append('ALTER TABLE "vehicle_analysis" ADD COLUMN IF NOT EXISTS'
-                     ' "' + name + '" ' + coltype)
     # v4 activity repairs: mirror session_activity_columns() plus the flat
     # trace activity attributes for tables created before this change.
     for field in ACTIVITY_COUNT_FIELDS:
