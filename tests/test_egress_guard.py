@@ -305,6 +305,66 @@ def blocked_episode_race(path):
         assert (g.SOFT_BYTES, g.HARD_BYTES) == (50_000_000_000, 200_000_000_000)
 
 
+def planned_boot(path):
+    import contextlib
+    import io
+
+    args = ["--state-dir", str(path)]
+    services = ["--resume-services", "db,app"]
+    resume = args + ["unblock", "--planned-boot", "demo"] + services
+    now = time.time()
+    healthy = dict(version=2, project="demo", used_bytes=100, last={"s3": 10},
+                   last_write={"s3": 1}, instance="db", sample_at=now,
+                   blocked=False, day=g.day_at(now), month=g.day_at(now)[:7],
+                   day_used_bytes=100, month_used_bytes=100, alerted=[],
+                   storage_used_bytes=30, storage_limit_bytes=50)
+
+    def denied():
+        with contextlib.redirect_stderr(io.StringIO()):
+            try:
+                g.main(resume)
+            except SystemExit as exc:
+                assert exc.code == 2
+            else:
+                raise AssertionError("unexpected unblock")
+        assert g.load(path)["blocked"] and (path / "lease").read_text().strip() == "0"
+
+    with patch.dict(os.environ, INVOCATION_ID="i", MAINPID=str(os.getpid()), SERVICE_RESULT="success"), \
+            patch.object(g, "stop") as stop, patch.object(g, "docker") as docker, \
+            patch.object(g, "boot_id", return_value="a" * 32) as boot, \
+            patch.object(subprocess, "run") as systemctl:
+        for changes, system, running, failed in [
+                ({}, "running", "db app", False), ({}, "stopping", "db", False),
+                ({"sample_at": 1}, "stopping", "db app", False),
+                ({"blocked": True, "reason": "manual"}, "stopping", "db app", False),
+                ({"metrics_failure_count": 1}, "stopping", "db app", False),
+                ({}, "stopping", "app db", True), ({}, "stopping", "app db", False)]:
+            g.save(path, dict(healthy, **changes))
+            systemctl.return_value.stdout = system
+            docker.return_value = running
+            stop.side_effect = RuntimeError() if failed else None
+            g.main(args + ["prepare-stop"])
+            try:
+                g.main(args + ["trip", "--systemd-stop", "--project", "demo"] + services)
+            except RuntimeError:
+                assert failed
+            assert bool(g.load(path).get("planned_boot")) == (
+                not changes and system == "stopping" and running == "app db" and not failed)
+            denied()
+        boot.return_value = "b" * 32
+        state = g.load(path)
+        for changes in ({"used_bytes": g.HARD_BYTES, "day_used_bytes": g.HARD_BYTES},
+                        {"used_bytes": g.MONTH_BYTES, "month_used_bytes": g.MONTH_BYTES},
+                        {"storage_used_bytes": 50}, {"block_episode": "other"}):
+            g.save(path, dict(state, **changes))
+            denied()
+        g.save(path, state)
+        with contextlib.redirect_stdout(io.StringIO()):
+            g.main(resume)
+        assert not g.load(path)["blocked"] and "planned_boot" not in g.load(path)
+        assert g.load(path)["used_bytes"] == 100 and (path / "lease").read_text().strip() == "0"
+
+
 def planned_stop_alerts(path):
     config = path / "telegram.json"
     for prepared, result, matching, protected, stop_failed in (
@@ -697,6 +757,7 @@ def main():
         blocked_episode_race(episode_path)
         planned_path = path / "planned"
         planned_path.mkdir(mode=0o700)
+        planned_boot(planned_path)
         planned_stop_alerts(planned_path)
         condition_path = path / "condition"
         condition_path.mkdir(mode=0o700)

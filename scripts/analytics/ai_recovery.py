@@ -370,15 +370,23 @@ def recover(a, ctx, cfg, metric_registry, price_digest, prices):
         if flight is None or not (cfg.get("grpc_url") or "").strip():
             raise a._ai_no_flight()
         upper = {}
+        indexes = {table: a._RawIndex() for table in a.AI_FENCE_TABLES}
         metas = a._ai_metric_metas(ctx)
         sources = [(table, None) for table in a.AI_FENCE_TABLES] + list(a.json.loads(metric_registry))
         for table, instrument in sources:
             sql = a._ai_table_sql(table) if instrument is None else 'SELECT * FROM "' + table.replace('"', '""') + '"'
+            sink = recovery.sink(table, instrument, (metas or {}).get(table))
+
+            def accept(cols, rows):
+                if table in indexes:
+                    indexes[table].add(cols, rows)
+                sink(cols, rows)
+
             _, _, marks = flight.flight_query(
                 sql, endpoint=cfg["grpc_url"], db=ctx[2],
                 user=cfg.get("user") or "", password=cfg.get("password") or "",
                 lower=None, max_rows=cfg["max_rows"],
-                row_sink=recovery.sink(table, instrument, (metas or {}).get(table)))
+                row_sink=accept)
             upper[table] = dict(marks)
         recovery.prepare()
         recovery.reduce(prices)
@@ -406,32 +414,24 @@ def recover(a, ctx, cfg, metric_registry, price_digest, prices):
         bound = a.retention_boundary(ctx, "otel", cfg.get("otel_ttl", ""), now)
         total = 0
         batch_limit = min(500, cfg["max_rows"])
-        for kind in ("session", "activity", "daily", "tool"):
-            batch = []
-            for key, value in recovery.outputs(kind):
-                if kind == "session" and value.get("session_start") is None:
-                    continue
-                batch.append((key, value))
-                if len(batch) == batch_limit:
-                    total += write_batch(a, ctx, cfg, prices, bound, now, kind, batch)
-                    batch = []
-            if batch:
-                total += write_batch(a, ctx, cfg, prices, bound, now, kind, batch)
-        for kind in a.AI_SUMMARY_KEYS:
-            def contains(key):
-                return recovery.db.execute(
-                    "SELECT 1 FROM output WHERE kind=? AND identity=?",
-                    (kind, packed(key))).fetchone() is not None
-            a._ai_prune_summary(ctx, cfg, kind, contains, bound)
+        batch = {}
+        for key, value in recovery.outputs("session"):
+            if value.get("session_start") is not None:
+                batch[key] = value
+            if len(batch) == batch_limit:
+                total += a._write_sessions(ctx, cfg, batch, bound, now)
+                batch = {}
+        if batch:
+            total += a._write_sessions(ctx, cfg, batch, bound, now)
+
+        def values(kind):
+            for _, value in recovery.outputs(kind):
+                yield value
+
+        total += a._write_ai_days(ctx, cfg, values("activity"), values("daily"),
+                                  values("tool"), bound)
         a._ai_commit_state(ctx, a._ai_encode_fence(upper), metric_registry, price_digest)
+        a._cache_snapshot(ctx, cfg, upper, indexes)
         return total
     finally:
         recovery.close()
-
-
-def write_batch(a, ctx, cfg, prices, bound, now, kind, batch):
-    values = [value for _, value in batch]
-    return a._ai_write(ctx, cfg, dict(batch) if kind == "session" else {},
-                       values if kind == "activity" else [], [], prices, bound, now,
-                       computed=(values if kind == "daily" else [],
-                                 values if kind == "tool" else []), reconcile=False)

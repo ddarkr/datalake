@@ -19,7 +19,7 @@ Reads GREPTIME_* connection env plus:
   after derived writes. No timestamp HOLD exists (server DEFAULT stamps
   predate visibility, so no finite hold is sound). Any fence signal that
   cannot prove completeness (missing grpc/pyarrow/protobuf, missing or
-  unproved watermarks, STALE_CURSOR below the flushed frontier, digest
+  unproved watermarks, unresolved snapshot differences, digest
   or revision mismatch, AGG_AI_FULL_REBUILD=1) rebuilds instead of
   skipping.
 
@@ -27,7 +27,7 @@ Retention policy (fail-closed; obsolete starts and fully retained daily keys):
   AI summaries default to a bounded fenced pass and fall back to the
   full retained-range rebuild (see docs/ai-incremental.md) whenever the
   sequence fence is unproved: missing Flight deps/grpc endpoint/state
-  table, STALE_CURSOR below the flushed frontier, generation reset,
+  table, unverified snapshot after a stale cursor, generation reset,
   metric-registry/price-digest or logic revision mismatch, or
   AGG_AI_FULL_REBUILD=1. Price
   policy: a changed LiteLLM table digest rebuilds every cost cell (new
@@ -40,13 +40,13 @@ Retention policy (fail-closed; obsolete starts and fully retained daily keys):
   one. A late earlier span moves a session's TIME INDEX start, which lands
   as a new row under the same (client, session_id) key: each session insert
   is followed by a DELETE scoped to that (client, session_id) removing
-  other starts, so one logical session stays one row (repeat runs rewrite
-  the same row). Same session_id under another client is a different row.
+  other starts, so one logical session stays one row. The same session_id
+  under another client is a different row.
   Daily/tool windows keep stable day keys and overwrite in place; log scans
   start at floor_day so the first written day is fed by full-day data.
 
-Idempotent: summary rows share keys with existing rows, so re-running
-overwrites the same (key, time) rows. Missing source tables are skipped
+Idempotent: compare the stored values at each (key, time) before writing.
+Only new and changed rows are upserted. Missing source tables are skipped
 (exit 0 for that section); real SQL errors fail the section. Secrets are
 never printed.
 """
@@ -57,14 +57,17 @@ import datetime as dt
 import hashlib
 import json
 import os
+import pickle
 import re
 import signal
+import sqlite3
 import sys
 import time
 import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import closing
 
 from scripts.database.greptime_flight import local_sst_only_enabled
 from scripts.telemetry.activity import (ACTIVITY_COUNT_FIELDS, ACTIVITY_VALUE_FIELDS,
@@ -1613,6 +1616,85 @@ def _ai_table_sql(table):
     return "SELECT " + _ai_projection(table, cols) + " FROM " + table
 
 
+class _RawIndex:
+    """Disposable multiset of projected rows from a committed Flight snapshot.
+
+    Keep fingerprints only. A process restart or a different fence invalidates
+    this optimization. SQLite bounds the working set independently of history.
+    """
+    def __init__(self):
+        self.db = sqlite3.connect("")
+        self.db.execute("PRAGMA cache_size=-16384")
+        self.db.execute("CREATE TABLE seen (id BLOB PRIMARY KEY, n INTEGER) WITHOUT ROWID")
+        self.columns = None
+
+    def fingerprints(self, columns, rows):
+        if self.columns is None:
+            self.columns = tuple(columns)
+        if self.columns != tuple(columns):
+            raise _SnapshotChanged
+        for row in rows:
+            yield hashlib.sha256(pickle.dumps(tuple(row), protocol=5)).digest()
+
+    def add(self, columns, rows):
+        self.db.executemany(
+            "INSERT INTO seen VALUES (?,1) ON CONFLICT(id) DO UPDATE SET n=n+1",
+            ((key,) for key in self.fingerprints(columns, rows)))
+
+    def difference(self, flight, sql, options):
+        added = []
+
+        def compare(columns, rows):
+            for key, row in zip(self.fingerprints(columns, rows), rows):
+                hit = self.db.execute("UPDATE seen SET n=n-1 WHERE id=? AND n>0", (key,))
+                if not hit.rowcount:
+                    if len(added) >= options["max_rows"]:
+                        raise _SnapshotChanged
+                    added.append(row)
+
+        # Consume old multiplicities exactly once, even across IPC batches.
+        # Roll back the comparison before any derived write can fail.
+        try:
+            cols, _, marks = flight.flight_query(sql, lower=None, row_sink=compare, **options)
+            if self.db.execute("SELECT 1 FROM seen WHERE n>0 LIMIT 1").fetchone():
+                raise _SnapshotChanged
+            return cols, added, marks
+        finally:
+            self.db.rollback()
+
+
+class _SnapshotChanged(Exception):
+    """The old rows cannot be proved to be a subset of the new snapshot."""
+
+
+def _cache_snapshot(ctx, cfg, upper, indexes):
+    for index in indexes.values():
+        index.db.commit()
+    cfg["_raw_snapshot"] = (ctx, upper, indexes)
+
+
+def _snapshot_indexes(ctx, cfg, fence):
+    cached = cfg.get("_raw_snapshot")
+    if cached and cached[:2] == (ctx, fence):
+        return cached[2]
+    return {}
+
+
+def _advance_snapshot(ctx, cfg, fence, frames, upper):
+    indexes = _snapshot_indexes(ctx, cfg, fence)
+    if not indexes:
+        return
+    # The durable checkpoint is already committed. Never reuse a partially
+    # updated index, including after an overwrite or a schema change.
+    cfg.pop("_raw_snapshot", None)
+    try:
+        for table, cols, rows in frames:
+            indexes[table].add(cols, rows)
+        _cache_snapshot(ctx, cfg, upper, indexes)
+    except (sqlite3.Error, _SnapshotChanged):
+        sys.stderr.write("aggregate: discarded temporary row index\n")
+
+
 def _ai_fenced_scan(ctx, cfg, fence):
     """One fenced delta per table. Returns (frames, upper) or raises.
 
@@ -1640,10 +1722,21 @@ def _ai_fenced_scan(ctx, cfg, fence):
     for table in AI_FENCE_TABLES:
         lower = (fence or {}).get(table) or None
         try:
-            cols, rows, marks = flight.flight_query(
-                _ai_table_sql(table), endpoint=endpoint, db=db,
-                user=user, password=password, lower=lower,
-                max_rows=cfg["max_rows"])
+            options = dict(endpoint=endpoint, db=db, user=user, password=password,
+                           max_rows=cfg["max_rows"])
+            sql = _ai_table_sql(table)
+            try:
+                cols, rows, marks = flight.flight_query(sql, lower=lower, **options)
+            except Exception as error:
+                index = _snapshot_indexes(ctx, cfg, fence).get(table)
+                if type(error).__name__ != "StaleFence" or not lower or index is None:
+                    raise
+                cols, rows, marks = index.difference(flight, sql, options)
+                if set(marks) != set(lower) or any(marks[r] < v for r, v in lower.items()):
+                    raise _SnapshotChanged
+                print("aggregate: verified snapshot delta", table, len(rows))
+        except _SnapshotChanged:
+            raise
         except Exception as exc:
             name = type(exc).__name__
             text = str(exc)
@@ -1670,28 +1763,39 @@ def _ai_no_flight():
 
 
 
-def _ai_session_pred(table, col, values):
-    seen = [];
-    [seen.append(v) for v in values if v and v not in seen]
+def _ai_session_pred(table, col, values, exclude=""):
+    seen = dict.fromkeys(v for v in values if v)
     if not seen:
         raise SqlError("ai incremental: empty dirty session set")
+    ids = ", ".join(str_lit(v) for v in seen)
     if table == "opentelemetry_traces":
-        ids = ", ".join(str_lit(v) for v in seen)
-        return ("SELECT " + _ai_projection(table, SPAN_COLS) +
-                " FROM " + table + " WHERE " +
-                " OR ".join(_ai_quote_ident(c) + " IN (" + ids + ")"
-                            for c in AI_SPAN_SESSION_COLS))
-    # GreptimeDB 1.2.1 native JSONB: json_get_string(log_attributes,
-    # '$."dotted.key"'). Verified: '$."session.id"' reads dotted keys.
-    ors = []
-    for v in seen:
-        ors.append(" OR ".join(
-            "json_get_string(log_attributes, '$.\"" +
-            c.replace('"', '""').replace("'", "''") + "\"') = " + str_lit(v)
-            for c in AI_LOG_SESSION_COLS))
-    return ("SELECT " + _ai_projection(table, LOG_COLS) +
-            " FROM " + table + " WHERE " +
-            " OR ".join("(" + o + ")" for o in ors))
+        cols = SPAN_COLS
+        fields = [_ai_quote_ident(c) for c in AI_SPAN_SESSION_COLS]
+    else:
+        # GreptimeDB JSONB dotted keys. Evaluate each alias once per batch.
+        cols = LOG_COLS
+        fields = ["json_get_string(log_attributes, " + str_lit('$."' + c + '"') + ")"
+                  for c in AI_LOG_SESSION_COLS]
+    where = " OR ".join(field + " IN (" + ids + ")" for field in fields)
+    return ("SELECT " + _ai_projection(table, cols) +
+            " FROM " + table + " WHERE (" + where + ")" + exclude)
+
+
+def _ai_exclude_days(days):
+    """Exclude only complete UTC reads. Coalesce adjacent half-open ranges."""
+    ranges = []
+    for day in sorted(days):
+        end = day + dt.timedelta(days=1)
+        if ranges and ranges[-1][1] == day:
+            ranges[-1] = (ranges[-1][0], end)
+        else:
+            ranges.append((day, end))
+    if not ranges or len(ranges) > 64:
+        # Keep SQL bounded for fragmented histories. Read the original scope.
+        return ""
+    return " AND NOT (" + " OR ".join(
+        "(timestamp >= " + ts_lit(start) + " AND timestamp < " + ts_lit(end) + ")"
+        for start, end in ranges) + ")"
 
 
 def _ai_filter_logs(cols, rows, wanted):
@@ -1876,6 +1980,8 @@ def _ai_incremental(ctx, cfg):
                                prices)
     try:
         frames, upper = _ai_fenced_scan(ctx, cfg, fence or None)
+    except _SnapshotChanged:
+        return _ai_fenced_full(ctx, cfg, metric_registry, price_digest, prices)
     except Exception as exc:
         if type(exc).__name__ in ("StaleFence", "FlightUnavailable"):
             return _ai_fenced_full(ctx, cfg, metric_registry, price_digest,
@@ -1901,16 +2007,18 @@ def _ai_incremental(ctx, cfg):
     if not keys and not _ai_delta_days(new_spans, new_logs, metric_rows):
         _ai_commit_state(ctx, _ai_encode_fence(upper), metric_registry,
                          price_digest)
+        _advance_snapshot(ctx, cfg, fence, frames, upper)
         return 0
     now = utcnow()
     bound = retention_boundary(ctx, "otel", cfg.get("otel_ttl", ""), now)
     sessions, act_days, day_spans, dirty_days = _ai_dirty_recompute(
         ctx, cfg, keys, prices, metric_rows=metric_rows,
         delta_rows=rows_by_table)
-    return _ai_write(ctx, cfg, sessions, act_days, day_spans, prices,
-                     bound, now, dirty_days=dirty_days,
-                     commit=(_ai_encode_fence(upper), metric_registry,
-                             price_digest))
+    count = _ai_write(ctx, cfg, sessions, act_days, day_spans, prices,
+                      bound, now, dirty_days=dirty_days,
+                      commit=(_ai_encode_fence(upper), metric_registry, price_digest))
+    _advance_snapshot(ctx, cfg, fence, frames, upper)
+    return count
 
 
 def _ai_delta_rows(frames):
@@ -2125,13 +2233,15 @@ def _ai_dirty_recompute(ctx, cfg, keys, prices, metric_rows=None,
     # cross-day history too (native-over-trace applies per session, not
     # per day). Discover cohort ids from the dirty-day trace/log scans,
     # then fetch their complete history before the single global merge.
-    day_trace_rows, day_log_rows = [], []
+    day_traces, day_logs = {}, {}
+    cohort = set(sids)
     for day in sorted(days):
         nxt = day + dt.timedelta(days=1)
         dcols, drows = guarded_fetch(
             base_url, auth, db,
             _ai_day_pred("opentelemetry_traces", SPAN_COLS, day, nxt),
             cfg["max_rows"])
+        day_traces[day] = _ai_index_day(scols, dcols, drows, cohort)
         try:
             gcols, grows = guarded_fetch(
                 base_url, auth, db,
@@ -2140,58 +2250,20 @@ def _ai_dirty_recompute(ctx, cfg, keys, prices, metric_rows=None,
         except SqlError as e:
             if not is_missing_table(e):
                 raise
-            gcols, grows = list(LOG_COLS), []
-        day_trace_rows.append((dcols, drows))
-        day_log_rows.append((gcols, grows))
-    cohort = set(sids)
-    for dcols, drows in day_trace_rows:
-        idx = {c: i for i, c in enumerate(dcols)}
-        for col in AI_SPAN_SESSION_COLS:
-            pos = idx.get(col)
-            if pos is None:
-                continue
-            for row in drows:
-                if pos < len(row) and row[pos]:
-                    cohort.add(row[pos])
-    for gcols, grows in day_log_rows:
-        idx = {c: i for i, c in enumerate(gcols)}
-        pos = idx.get("log_attributes")
-        if pos is None:
-            continue
-        for row in grows:
-            try:
-                attrs = attrs_of({"log_attributes": row[pos]}) if pos < len(row) else {}
-            except Exception:
-                attrs = {}
-            for col in AI_LOG_SESSION_COLS:
-                val = attrs.get(col)
-                if isinstance(val, str) and val:
-                    cohort.add(val)
-    if set(cohort) != set(sids):
-        extra = sorted(set(cohort) - set(sids))
+        else:
+            day_logs[day] = _ai_index_day(lcols, gcols, grows, cohort, logs=True)
+    extra = sorted(cohort.difference(sids))
+    if extra:
         scols, srows = _ai_union_session_rows(
             base_url, auth, db, cfg, "opentelemetry_traces", scols, srows,
-            extra, trace_seen)
+            extra, trace_seen, day_traces)
         lcols, lrows = _ai_union_session_rows(
             base_url, auth, db, cfg, "opentelemetry_logs", lcols, lrows,
-            extra, log_seen)
-        lrows = _ai_filter_logs(lcols, lrows, set(cohort))
-    # Single global merge over the union of session history + dirty-day
-    # rows: per-day remerges overwrite cross-day native matches (an Aug
-    # trace matched to a Sep native log loses its usage when the Aug day
-    # re-merges day-only). Union raw rows first, dedupe once globally.
-    trace_rows = list(srows)
-    for dcols, drows in day_trace_rows:
-        pos = {c: i for i, c in enumerate(dcols)}
-        for row in drows:
-            trace_rows.append([row[pos[c]] if c in pos and pos[c] < len(row) else None
-                               for c in scols])
-    log_rows = list(lrows)
-    for gcols, grows in day_log_rows:
-        pos = {c: i for i, c in enumerate(gcols)}
-        for row in grows:
-            log_rows.append([row[pos[c]] if c in pos and pos[c] < len(row) else None
-                             for c in lcols])
+            extra, log_seen, day_logs)
+    # Keep the original session-first merge order, including sessionless
+    # day rows. Per-day merges would lose cross-day native matches.
+    trace_rows = srows + [row for batch in day_traces.values() for row, _ in batch]
+    log_rows = lrows + [row for batch in day_logs.values() for row, _ in batch]
     logs = dedupe_logs(lcols, log_rows)
     spans = _ai_merge(scols, trace_rows, logs)
     day_spans = list(spans)
@@ -2205,9 +2277,57 @@ def _ai_dirty_recompute(ctx, cfg, keys, prices, metric_rows=None,
     return (kept or sessions), activity_days, day_spans, set(days)
 
 
+def _ai_index_day(cols, source_cols, rows, cohort, logs=False):
+    """Align full day rows once and retain their matching session aliases."""
+    pos = {c: i for i, c in enumerate(source_cols)}
+    if logs:
+        attr_pos = cols.index("log_attributes")
+    else:
+        positions = [cols.index(c) for c in AI_SPAN_SESSION_COLS]
+    indexed = []
+    for row in rows:
+        aligned = [row[pos[c]] if c in pos and pos[c] < len(row) else None
+                   for c in cols]
+        if logs:
+            attrs = attrs_of({"log_attributes": aligned[attr_pos]})
+            ids = tuple(v for c in AI_LOG_SESSION_COLS
+                        if isinstance(v := attrs.get(c), str) and v)
+        else:
+            ids = tuple(aligned[i] for i in positions if aligned[i])
+        cohort.update(ids)
+        indexed.append((aligned, ids))
+    return indexed
+
+
+def _ai_cross_day_tie(cols, rows):
+    """A split read cannot prove which copy won an order-sensitive tie."""
+    first_day = {}
+    logs = "log_attributes" in cols
+    for row in rows:
+        raw = dict(zip(cols, row))
+        day = _ai_day_of_raw(raw)
+        keys = []
+        if logs:
+            record = norm_log(raw)
+            edit = attrs_of(raw).get("tool_use_id")
+            if edit:
+                keys.append(("edit", str(edit)))
+            if record and record.get("turn_total") and record.get("turn") is not None:
+                keys.append(("turn", record["session"], record["turn"]))
+        else:
+            record = norm_span(raw)
+            if record["trace"] is not None or record["span"] is not None:
+                keys.append(("span", record["trace"], record["span"]))
+        if record and record.get("call_id"):
+            keys.append(("call", record["session"], record["call_id"]))
+        if any(first_day.setdefault(key, day) != day for key in keys):
+            return True
+    return False
+
+
 def _ai_union_session_rows(base_url, auth, db, cfg, table, cols, rows,
-                           extra, seen=None):
-    """Append cohort history; an optional seen set belongs to these same rows."""
+                           extra, seen=None, covered=None):
+    """Append cohort history, counting cached matches against the same caps."""
     out = list(rows)
     def identity(row):
         return hashlib.sha256(json.dumps(
@@ -2216,22 +2336,45 @@ def _ai_union_session_rows(base_url, auth, db, cfg, table, cols, rows,
     if seen is None:
         seen = {identity(row) for row in out}
     ordered = sorted(extra)
-    for start in range(0, len(ordered), 64):
-        batch = ordered[start:start + 64]
-        try:
-            ecols, erows = guarded_fetch(
-                base_url, auth, db,
-                _ai_session_pred(table, None, batch), cfg["max_rows"])
-        except SqlError as e:
-            if is_missing_table(e) and table == "opentelemetry_logs":
-                return cols, out
-            raise
+    exclude = _ai_exclude_days(covered or ())
+    cached = {}
+    if exclude:
+        # A row with multiple aliases counts once in each matching SQL
+        # batch. Replay it in batch order so first-match ties stay stable.
+        batch_of = {sid: i // 64 for i, sid in enumerate(ordered)}
+        for day_rows in covered.values():
+            for row, ids in day_rows:
+                for index in {batch_of[sid] for sid in ids if sid in batch_of}:
+                    cached.setdefault(index, []).append(row)
+    def history(batch, condition, matches):
+        ecols, erows = guarded_fetch(
+            base_url, auth, db,
+            _ai_session_pred(table, None, batch, condition), cfg["max_rows"])
+        if len(matches) + len(erows) > cfg["max_rows"]:
+            raise SqlError("ai session row cap exceeded: refusing partial write")
         if table == "opentelemetry_logs":
             erows = _ai_filter_logs(ecols, erows, set(batch))
         pos = {c: i for i, c in enumerate(ecols)}
         for row in erows:
-            aligned = [row[pos[c]] if c in pos and pos[c] < len(row) else None
-                       for c in cols]
+            matches.append([row[pos[c]] if c in pos and pos[c] < len(row) else None
+                            for c in cols])
+
+    for start in range(0, len(ordered), 64):
+        batch = ordered[start:start + 64]
+        matches = cached.pop(start // 64, [])
+        reused = len(matches)
+        try:
+            history(batch, exclude, matches)
+            if (reused and (len(covered) > 1 or len(matches) > reused)
+                    and _ai_cross_day_tie(cols, matches)):
+                # Restore the original query order only for ambiguous batches.
+                matches = []
+                history(batch, "", matches)
+        except SqlError as e:
+            if is_missing_table(e) and table == "opentelemetry_logs":
+                return cols, out
+            raise
+        for aligned in matches:
             key = identity(aligned)
             if key not in seen:
                 seen.add(key)
@@ -2483,77 +2626,145 @@ def _ai_commit_state(ctx, fence_text, metric_registry, price_digest):
                   ts_lit(utcnow())]])
 
 
-AI_SUMMARY_KEYS = {
-    "daily": ("ai_daily_summary", ("day_start", "client", "provider", "model")),
-    "tool": ("ai_tool_daily", ("day_start", "tool_name", "client")),
-}
+_SUMMARY_JSON = {"models", "activity_sources"}
 
 
-def _ai_prune_summary(ctx, cfg, kind, contains, bound, days=None):
-    """Remove absent keys only after complete replacement writes succeed."""
-    table, columns = AI_SUMMARY_KEYS[kind]
-    limit = min(500, cfg["max_rows"])
-    for day in sorted(days) if days is not None else (None,):
-        if day is not None and bound is not None and day < bound:
-            continue
-        scope = (["day_start = " + ts_lit(day)] if day is not None else
-                 ["day_start >= " + ts_lit(bound)] if bound is not None else [])
-        cursor = None
-        while True:
-            filters = list(scope)
-            if cursor is not None:
-                after = []
-                equal = []
-                for column, value in zip(columns, cursor):
-                    after.append("(" + " AND ".join(equal + [column + " > " + value]) + ")")
-                    equal.append(column + " = " + value)
-                filters.append("(" + " OR ".join(after) + ")")
-            where = " WHERE " + " AND ".join(filters) if filters else ""
-            names, rows = fetch_rows(*ctx, "SELECT " + ", ".join(columns) +
+def _summary_projection(columns):
+    # Greptime returns raw JSONB bytes over HTTP for unconverted JSON columns.
+    return ", ".join("json_to_string(" + c + ") AS " + c if c in _SUMMARY_JSON else c
+                     for c in columns)
+
+
+def _stored_literals(columns, row):
+    """Compare the exact values used by INSERT, including NULLs and JSON shape."""
+    if len(row) != len(columns):
+        raise SqlError("invalid stored summary width")
+    values = []
+    for name, value in zip(columns, row):
+        if value is None:
+            values.append("NULL")
+        elif name in ("day_start", "session_start", "session_end"):
+            stamp = dt.datetime.fromisoformat(value) if isinstance(value, str) else parse_ts(value)
+            if stamp is None:
+                raise SqlError("invalid stored summary timestamp")
+            values.append(ts_lit(stamp))
+        elif name in _SUMMARY_JSON:
+            values.append(str_lit(json.dumps(json.loads(value), sort_keys=True)))
+        elif isinstance(value, str):
+            values.append(str_lit(value))
+        else:
+            values.append(num_lit(value))
+    return values
+
+
+def _stored_summary(ctx, table, columns, key_size, scope, limit, window=None):
+    """Read bounded pages of existing rows, including stale session anchors."""
+    keys = columns[:key_size]
+    cursor = None
+    while True:
+        filters = [scope] if scope else []
+        if cursor is not None:
+            after = []
+            equal = []
+            for column, value in zip(keys, cursor):
+                after.append("(" + " AND ".join(equal + [column + " > " + value]) + ")")
+                equal.append(column + " = " + value)
+            filters.append("(" + " OR ".join(after) + ")")
+        where = " WHERE " + " AND ".join(filters) if filters else ""
+        try:
+            names, rows = fetch_rows(*ctx, "SELECT " + _summary_projection(columns) +
                                      " FROM " + table + where + " ORDER BY " +
-                                     ", ".join(columns) + " LIMIT " + str(limit))
-            if names != list(columns) or len(rows) > limit:
-                raise SqlError("invalid AI summary key page")
-            stale = []
-            for row in rows:
-                if len(row) != len(columns) or any(not isinstance(v, str) for v in row[1:]):
-                    raise SqlError("invalid AI summary key")
-                stamp = parse_ts(row[0])
-                if stamp is None:
-                    raise SqlError("invalid AI summary day")
-                key = (stamp, *row[1:])
-                cursor = [ts_lit(stamp)] + [str_lit(v) for v in row[1:]]
-                if not contains(key):
-                    stale.append("(" + " AND ".join(
-                        col + " = " + value for col, value in zip(columns, cursor)) + ")")
-            # Bounded predicates avoid the planner cost of hundreds of OR keys.
-            for offset in range(0, len(stale), 32):
+                                     ", ".join(keys) + " LIMIT " + str(limit))
+        except SqlError as error:
+            if "Too many files to read concurrently:" not in str(error):
+                raise
+            # Bisect the remaining keyset, retaining both unbounded tails.
+            # Only split on a proven scan limit; never discard late anchors.
+            lo, hi = window or (dt.datetime(1677, 9, 21), dt.datetime(2262, 4, 12))
+            if hi - lo <= dt.timedelta(seconds=1):
+                raise
+            mid = lo + (hi - lo) / 2
+            for op, bounds in (("<", (lo, mid)), (">=", (mid, hi))):
+                narrower = " AND ".join(filters + [keys[0] + op + ts_lit(mid)])
+                yield from _stored_summary(ctx, table, columns, key_size,
+                                           narrower, limit, bounds)
+            return
+        if names != list(columns) or len(rows) > limit:
+            raise SqlError("invalid AI summary key page")
+        previous = cursor
+        for row in rows:
+            if len(row) != len(columns) or any(not isinstance(v, str) for v in row[1:key_size]):
+                raise SqlError("invalid AI summary key")
+            values = _stored_literals(columns, row)
+            cursor = values[:key_size]
+            if cursor[0] == "NULL":
+                raise SqlError("invalid summary timestamp")
+            yield row, values
+        if len(rows) < limit:
+            break
+        if cursor == previous:
+            raise SqlError("summary cursor did not advance")
+
+
+def _stored_days(ctx, cfg, table, columns, key_size, bound, days):
+    if days is None:
+        scopes = ["day_start >= " + ts_lit(bound) if bound is not None else ""]
+    else:
+        # Each day has a single UTC key. Batch exact keys without touching
+        # intervening days whose results must survive this incremental pass.
+        stamps = [ts_lit(d) for d in sorted(days) if bound is None or d >= bound]
+        scopes = ["day_start IN (" + ", ".join(stamps[i:i + 64]) + ")"
+                  for i in range(0, len(stamps), 64)]
+    for scope in scopes:
+        for _, stored in _stored_summary(ctx, table, columns, key_size, scope,
+                                         min(500, cfg["max_rows"])):
+            yield stored[:key_size], stored
+
+
+def _write_days(ctx, cfg, tables, bound, days=None):
+    """Compare during the existing keyset scan. Defer deletes until every insert succeeds.
+
+    Temporary SQLite spills to disk for a full recovery. Keep only one page
+    of existing rows and one batch of changed rows in Python at a time.
+    """
+    total = 0
+    limit = min(500, cfg["max_rows"])
+    with closing(sqlite3.connect("")) as db:
+        db.execute("CREATE TABLE pending (identity TEXT PRIMARY KEY, cells TEXT)")
+        db.execute("CREATE TABLE stale (target TEXT, predicate TEXT)")
+        for table, columns, key_size, rows, prune in tables:
+            db.executemany("INSERT INTO pending VALUES (?,?)",
+                           ((json.dumps(row[:key_size]), json.dumps(row)) for row in rows))
+            if not prune and not db.execute("SELECT 1 FROM pending LIMIT 1").fetchone():
+                continue
+            for key, stored in _stored_days(ctx, cfg, table, columns, key_size, bound, days):
+                identity = json.dumps(key)
+                expected = db.execute("SELECT cells FROM pending WHERE identity=?",
+                                      (identity,)).fetchone()
+                if expected is not None:
+                    if expected[0] == json.dumps(stored):
+                        db.execute("DELETE FROM pending WHERE identity=?", (identity,))
+                elif prune:
+                    predicate = "(" + " AND ".join(c + " = " + v for c, v in zip(columns, key)) + ")"
+                    db.execute("INSERT INTO stale VALUES (?,?)", (table, predicate))
+            changed = db.execute("SELECT cells FROM pending ORDER BY rowid")
+            while batch := changed.fetchmany(limit):
+                insert_rows(*ctx, table, columns, [json.loads(row) for row, in batch])
+                total += len(batch)
+            db.execute("DELETE FROM pending")
+        for table, in db.execute("SELECT DISTINCT target FROM stale"):
+            stale = db.execute("SELECT predicate FROM stale WHERE target=?", (table,))
+            while batch := stale.fetchmany(32):
                 request_sql(*ctx, "DELETE FROM " + table + " WHERE " +
-                            " OR ".join(stale[offset:offset + 32]))
-            if len(rows) < limit:
-                break
+                            " OR ".join(predicate for predicate, in batch))
+    return total
 
 
-def _ai_write(ctx, cfg, sessions, activity_days, spans, prices, bound, now,
-              commit=None, dirty_days=None, computed=None, reconcile=True):
+def _write_sessions(ctx, cfg, sessions, bound, now):
+    if not sessions:
+        return 0
     base_url, auth, db = ctx
     ttl = cfg.get("otel_ttl", "")
-    total = 0
-    old_rows = []
-    if sessions:
-        clients = {}
-        for client, sid in sessions:
-            clients.setdefault(client, []).append(str_lit(sid))
-        predicates = ["(client = " + str_lit(client) + " AND session_id IN (" +
-                      ",".join(ids) + "))" for client, ids in clients.items()]
-        _, old_rows = guarded_fetch(base_url, auth, db,
-            "SELECT client, session_id, session_start FROM ai_session_summary WHERE " +
-            " OR ".join(predicates), cfg["max_rows"])
-    expired = {(client, sid) for client, sid, start in old_rows
-               if not fully_retained(parse_ts(start), ttl, now, bound)}
-    stale = {(client, sid) for client, sid, start in old_rows
-             if (client, sid) in sessions and
-             parse_ts(start) != sessions[(client, sid)].get("session_start")}
     session_cols = ["session_start", "session_id", "client", "provider", "models",
                     "model_count", "session_end", "duration_s", "input_tokens",
                     "output_tokens", "cache_read_tokens", "cache_write_tokens",
@@ -2561,6 +2772,27 @@ def _ai_write(ctx, cfg, sessions, activity_days, spans, prices, bound, now,
                     "cost_estimated_usd", "cost_unpriced_calls",
                     "llm_spans", "tool_calls", "error_count"] + list(ACTIVITY_FIELDS) + [
                     "repo", "branch", "outcome", "activity_sources"]
+    clients = {}
+    for client, sid in sessions:
+        clients.setdefault(client, []).append(str_lit(sid))
+    predicates = ["(client = " + str_lit(client) + " AND session_id IN (" +
+                  ",".join(ids) + "))" for client, ids in clients.items()]
+    scope = "(" + " OR ".join(predicates) + ")"
+    expired, stale, existing = set(), set(), {}
+    # One extra slot lets a normal 500-session recovery batch finish in one read.
+    # A failed DELETE can leave more anchors than the batch size.
+    for row, values in _stored_summary(ctx, "ai_session_summary", session_cols, 3,
+                                       scope, min(501, cfg["max_rows"])):
+        start, sid, client = row[:3]
+        key = (client, sid)
+        stamp = dt.datetime.fromisoformat(start) if isinstance(start, str) else parse_ts(start)
+        if not fully_retained(stamp, ttl, now, bound):
+            expired.add(key)
+        elif key in sessions:
+            if stamp != sessions[key].get("session_start"):
+                stale.add(key)
+            else:
+                existing[key] = values
     pending = []
     for key, s in sessions.items():
         if key in expired or not fully_retained(s.get("session_start"), ttl, now, bound):
@@ -2579,11 +2811,13 @@ def _ai_write(ctx, cfg, sessions, activity_days, spans, prices, bound, now,
                      [num_lit(s.get(field)) for field in ACTIVITY_FIELDS] +
                      [str_lit(s.get(field)) for field in ("repo", "branch", "outcome")] +
                      [str_lit(json.dumps(s.get("activity_sources") or {}, sort_keys=True))]))
+    changed = [row for s, row in pending
+               if existing.get((s["client"], s["session_id"])) != row]
     if pending:
         # All eligible session batches land before any scoped stale-start
         # delete: a failed batch keeps old anchors (restart converges).
         insert_rows(base_url, auth, db, "ai_session_summary",
-                    session_cols, [row for _, row in pending])
+                    session_cols, changed)
         stale_predicates = [
             "(session_id = " + str_lit(s["session_id"]) + " AND client = " +
             str_lit(s["client"]) + " AND session_start != " +
@@ -2593,68 +2827,68 @@ def _ai_write(ctx, cfg, sessions, activity_days, spans, prices, bound, now,
         for offset in range(0, len(stale_predicates), 32):
             request_sql(base_url, auth, db, "DELETE FROM ai_session_summary WHERE " +
                         " OR ".join(stale_predicates[offset:offset + 32]))
-        total += len(pending)
+    return len(changed)
+
+
+def _write_ai_days(ctx, cfg, activity_days, daily, tools, bound, dirty_days=None):
     activity_cols = ["day_start", "client"] + list(ACTIVITY_FIELDS) + ["activity_sources"]
-    activity_rows = []
-    for day in activity_days:
-        if dirty_days is not None and day["day_start"] not in dirty_days:
-            continue
-        if bound and day["day_start"] < bound:
-            continue
-        activity_rows.append([ts_lit(day["day_start"]), str_lit(day["client"])] +
-                     [num_lit(day.get(field)) for field in ACTIVITY_FIELDS] +
-                     [str_lit(json.dumps(day.get("activity_sources") or {}, sort_keys=True))])
-    if activity_rows:
-        insert_rows(base_url, auth, db, "ai_activity_daily",
-                    activity_cols, activity_rows)
-        total += len(activity_rows)
+
+    def activity_rows():
+        for day in activity_days:
+            if dirty_days is not None and day["day_start"] not in dirty_days:
+                continue
+            if bound and day["day_start"] < bound:
+                continue
+            yield ([ts_lit(day["day_start"]), str_lit(day["client"])] +
+                   [num_lit(day.get(field)) for field in ACTIVITY_FIELDS] +
+                   [str_lit(json.dumps(day.get("activity_sources") or {}, sort_keys=True))])
+
     daily_cols = ["day_start", "client", "provider", "model", "input_tokens",
-                     "output_tokens", "cache_read_tokens", "cache_write_tokens",
-                     "reasoning_tokens", "total_tokens", "cost_usd", "cost_source",
-                     "cost_estimated_usd", "cost_unpriced_calls",
-                     "llm_spans", "tool_calls", "active_sessions", "error_count"]
-    daily_rows = []
-    daily_keys = set()
-    for d in (computed[0] if computed is not None else summarize_daily(spans, prices)):
-        if dirty_days is not None and d["day"] not in dirty_days:
-            continue
-        if bound and d["day"] < bound:
-            continue  # partly expired day: keep the old row
-        if reconcile:
-            daily_keys.add((d["day"], d["client"], d["provider"], d["model"]))
-        daily_rows.append([ts_lit(d["day"]), str_lit(d["client"]), str_lit(d["provider"]),
-                      str_lit(d["model"]), num_lit(d["input"]), num_lit(d["output"]),
-                      num_lit(d["cache_read"]), num_lit(d["cache_write"]),
-                      num_lit(d["reasoning"]), num_lit(d["total"]), num_lit(d["cost"]),
-                      str_lit(d["cost_source"]), num_lit(d.get("cost_estimated_usd")),
-                      num_lit(d.get("cost_unpriced_calls")), num_lit(d["llm_spans"]),
-                      num_lit(d["tool_calls"]), num_lit(d["sessions"]),
-                      num_lit(d["errors"])])
-    if daily_rows:
-        insert_rows(base_url, auth, db, "ai_daily_summary",
-                    daily_cols, daily_rows)
-        total += len(daily_rows)
+                  "output_tokens", "cache_read_tokens", "cache_write_tokens",
+                  "reasoning_tokens", "total_tokens", "cost_usd", "cost_source",
+                  "cost_estimated_usd", "cost_unpriced_calls",
+                  "llm_spans", "tool_calls", "active_sessions", "error_count"]
+
+    def daily_rows():
+        for d in daily:
+            if dirty_days is not None and d["day"] not in dirty_days:
+                continue
+            if bound and d["day"] < bound:
+                continue  # partly expired day: keep the old row
+            yield [ts_lit(d["day"]), str_lit(d["client"]), str_lit(d["provider"]),
+                   str_lit(d["model"]), num_lit(d["input"]), num_lit(d["output"]),
+                   num_lit(d["cache_read"]), num_lit(d["cache_write"]),
+                   num_lit(d["reasoning"]), num_lit(d["total"]), num_lit(d["cost"]),
+                   str_lit(d["cost_source"]), num_lit(d.get("cost_estimated_usd")),
+                   num_lit(d.get("cost_unpriced_calls")), num_lit(d["llm_spans"]),
+                   num_lit(d["tool_calls"]), num_lit(d["sessions"]),
+                   num_lit(d["errors"])]
+
     tool_cols = ["day_start", "tool_name", "client", "calls", "errors", "avg_duration_ms"]
-    tool_rows = []
-    tool_keys = set()
-    for t in (computed[1] if computed is not None else summarize_tools(spans)):
-        if dirty_days is not None and t["day"] not in dirty_days:
-            continue
-        if bound and t["day"] < bound:
-            continue  # partly expired day: keep the old row
-        if reconcile:
-            tool_keys.add((t["day"], t["tool"], t["client"]))
-        tool_rows.append([ts_lit(t["day"]), str_lit(t["tool"]), str_lit(t["client"]),
-                      num_lit(t["calls"]), num_lit(t["errors"]), num_lit(t["avg_ms"])])
-    if tool_rows:
-        insert_rows(base_url, auth, db, "ai_tool_daily",
-                    tool_cols, tool_rows)
-        total += len(tool_rows)
-    if reconcile:
-        for kind, keys in (("daily", daily_keys), ("tool", tool_keys)):
-            _ai_prune_summary(ctx, cfg, kind, keys.__contains__, bound, dirty_days)
+
+    def tool_rows():
+        for t in tools:
+            if dirty_days is not None and t["day"] not in dirty_days:
+                continue
+            if bound and t["day"] < bound:
+                continue  # partly expired day: keep the old row
+            yield [ts_lit(t["day"]), str_lit(t["tool"]), str_lit(t["client"]),
+                   num_lit(t["calls"]), num_lit(t["errors"]), num_lit(t["avg_ms"])]
+
+    return _write_days(ctx, cfg, (
+        ("ai_activity_daily", activity_cols, 2, activity_rows(), False),
+        ("ai_daily_summary", daily_cols, 4, daily_rows(), True),
+        ("ai_tool_daily", tool_cols, 3, tool_rows(), True),
+    ), bound, dirty_days)
+
+
+def _ai_write(ctx, cfg, sessions, activity_days, spans, prices, bound, now,
+              commit=None, dirty_days=None):
+    total = _write_sessions(ctx, cfg, sessions, bound, now)
+    total += _write_ai_days(ctx, cfg, activity_days, summarize_daily(spans, prices),
+                            summarize_tools(spans), bound, dirty_days)
     if commit is not None:
-        _ai_commit_state(ctx, commit[0], commit[1], commit[2])
+        _ai_commit_state(ctx, *commit)
     return total
 
 
@@ -2681,10 +2915,9 @@ def log_section(ctx, cfg):
             continue
         pending.append([ts_lit(stamp), str_lit(scope_name), str_lit(severity_text),
                         num_lit(count), num_lit(errors or None)])
-    insert_rows(base_url, auth, db, "ai_log_daily",
-                ["day_start", "scope_name", "severity_text", "log_count",
-                 "error_count"], pending)
-    return len(pending)
+    columns = ["day_start", "scope_name", "severity_text", "log_count", "error_count"]
+    return _write_days(ctx, cfg, [("ai_log_daily", columns, 3, pending, False)],
+                       max(bound, cutoff) if bound else cutoff)
 
 
 STATUS_PATH = "/ops/aggregate-status.json"

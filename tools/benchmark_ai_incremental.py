@@ -139,14 +139,15 @@ def log_val(ts, session, call, inp, outp):
         json.dumps({"service.name": "bench"}))) + ")"
 
 
-def build_fixture(history, new_kind):
+def build_fixture(history, new_kind, *, overlap_day=False):
     """Pinned VALUES blobs; arrival order is the commit order.
 
     History timestamps stay inside one pinned OLD hour (modulo 3600s):
     H2000 would otherwise cross Sep-21 into the late cohort and change
     the affected day volume with H, so both sizes share the same old
     history count vs the new Aug-23/Sep-21 rows. Trace/span PKs stay
-    unique via the row index.
+    unique via the row index. With overlap_day, the new rows (except the
+    delayed trace) share the old cohort's day and exercise history reuse.
     """
     spans, logs = [], []
     for i in range(history):
@@ -158,16 +159,17 @@ def build_fixture(history, new_kind):
             logs.append(log_val(ts + dt.timedelta(seconds=1), session,
                                 "r%d" % i, 120 + i % 30, 60 + i % 15))
     n_new = {"none": 0, "few": 5, "session": 20}[new_kind]
+    arrival = FIXTURE_BASE if overlap_day else LATE_BASE
     new_spans, new_logs = [], []
     for k in range(n_new):
         i = history + k
         # Old event time committed late: same fence delta as any new row.
         ts = (dt.datetime(2026, 8, 23, 10, 0, 0) if k == 0 and new_kind
-              else LATE_BASE + dt.timedelta(seconds=k * 61))
+              else arrival + dt.timedelta(seconds=k * 61))
         session = "late-shared" if new_kind == "session" else "late-%d" % k
         new_spans.append(span_val(i, ts, session, "codex", 200, 100,
                                   "rn%d" % k))
-        new_logs.append(log_val(LATE_BASE + dt.timedelta(seconds=k * 61),
+        new_logs.append(log_val(arrival + dt.timedelta(seconds=k * 61),
                                 session, "rn%d" % k, 220, 110))
     digest = hashlib.sha256(
         ("\n".join(spans + new_spans) + "\n" + "\n".join(
@@ -394,9 +396,10 @@ def measure_cell(args, auth, history, new_kind, repeats):
     base_db = "%s_h%d_%s" % (args.db, history, new_kind)
     if not DB_RE.match(base_db):
         raise RuntimeError("refusing unexpected db %r" % base_db)
-    spans, logs, new_spans, new_logs, digest = build_fixture(history,
-                                                             new_kind)
+    spans, logs, new_spans, new_logs, digest = build_fixture(
+        history, new_kind, overlap_day=args.overlap_day)
     report = {"history": history, "new": new_kind,
+              "overlap_day": args.overlap_day,
               "fixture_sha256": digest,
               "history_rows": len(spans) + len(logs),
               "new_rows": len(new_spans) + len(new_logs),
@@ -446,6 +449,8 @@ def measure_cell(args, auth, history, new_kind, repeats):
                              "opentelemetry_logs", new_logs)
             runs.append(summarize_run(
                 agg_call(sys.executable, tree, db, payload)))
+            if not all(isinstance(rows, list) for rows in runs[-1]["derived"].values()):
+                raise RuntimeError("failed to read derived tables for " + side)
         if side == "current":
             # Cursor actually persists and Flight is actually used: a
             # current side with zero fence reads is a both-full false
@@ -491,6 +496,8 @@ def main(argv=None):
     ap.add_argument("--history-sizes", default="200,2000")
     ap.add_argument("--new-kinds", default="none,few,session")
     ap.add_argument("--matrix", action="store_true")
+    ap.add_argument("--overlap-day", action="store_true",
+                    help="Place new sessions on the historical cohort day, retaining one delayed trace")
     ap.add_argument("--repeats", type=int, default=3)
     ap.add_argument("--max-rows", type=int, default=200000)
     ap.add_argument("--no-cleanup", action="store_true")
@@ -509,9 +516,7 @@ def main(argv=None):
     else:
         cells = [(args.history, args.new)]
     report = {"schema": SCHEMA, "baseline_root": args.baseline_root or None,
-              "grpc_url_note": "fenced current side reads deltas over "
-                               "gRPC Flight; baseline has no Flight path "
-                               "and always full-scans over HTTP SQL",
+              "grpc_url_note": "current uses gRPC Flight. Baseline behavior depends on its revision",
               "note": ("pinned fixture per cell shared by both sides; "
                        "arrival order is the commit order (an old event "
                        "time rides the new leg); ADMIN FLUSH_TABLE runs "

@@ -47,13 +47,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 cols, rows = ["count", "max"], [[0, None]]
             elif "FROM raw_retention_watermark" in stmt:
                 cols, rows = ["deleted_before"], Handler.watermark_rows
-            elif "FROM ai_session_summary" in stmt:
-                cols, rows = (["client", "session_id", "session_start"],
-                              Handler.summary_rows)
-            elif "FROM ai_daily_summary" in stmt:
-                cols, rows = ["day_start", "client", "provider", "model"], []
-            elif "FROM ai_tool_daily" in stmt:
-                cols, rows = ["day_start", "tool_name", "client"], []
+            elif any("FROM " + table in stmt for table in (
+                    "ai_session_summary", "ai_activity_daily", "ai_daily_summary",
+                    "ai_tool_daily", "ai_log_daily")):
+                cols = [c.strip().split(" AS ")[-1]
+                        for c in stmt.split(" FROM ", 1)[0][7:].split(",")]
+                rows = []
+                if "FROM ai_session_summary" in stmt:
+                    rows = [[start, sid, client] + [None] * (len(cols) - 3)
+                            for client, sid, start in Handler.summary_rows]
+                if "FROM ai_log_daily" in stmt:
+                    rows = Handler.log_summaries
             elif "FROM ai_aggregate_state" in stmt:
                 # Zero rows: incremental path falls back to full rebuild.
                 cols, rows = (["completed_through_ingest", "price_digest",
@@ -113,6 +117,7 @@ def serve():
 
 def _reset(span=None, logs=None, summary=None):
     Handler.seen.clear()
+    Handler.log_summaries = []
     Handler.span_cols, Handler.span_rows = span if span else (None, None)
     Handler.log_cols, Handler.log_rows = logs if logs else (None, None)
     Handler.summary_rows = summary if summary is not None else []
@@ -307,6 +312,15 @@ def test_log_groups_preserve_counts_nulls_and_raw_cap():
             (dt.datetime(2026, 9, 21), "app", "eRrOr", 1, 1),
             (dt.datetime(2026, 9, 21), "unknown", "UNSPECIFIED", 3, 1),
         }
+        Handler.log_summaries = [[stamp.isoformat(" "), *values] for stamp, *values in actual]
+        Handler.seen.clear()
+        assert agg.log_section(ctx, cfg) == 0
+        assert not any("INTO ai_log_daily" in s for s in Handler.seen)
+        # The unknown error count was accidentally stored as zero.
+        next(row for row in Handler.log_summaries if row[2] == "WARN")[4] = 0
+        assert agg.log_section(ctx, cfg) == 1
+        insert, = [s for s in Handler.seen if s.startswith("INSERT INTO ai_log_daily")]
+        assert "'WARN', 1, NULL" in insert
         Handler.seen.clear()
         try:
             agg.log_section(ctx, dict(cfg, max_rows=7))

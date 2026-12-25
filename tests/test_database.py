@@ -56,8 +56,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 cols, rows, types = ["table_name", "create_options"], [], None
             elif "FROM raw_retention_watermark" in stmt:
                 cols, rows, types = ["deleted_before"], Handler.retention_rows, None
-            elif "FROM ai_daily_summary" in stmt or "FROM ai_tool_daily" in stmt:
-                cols = [c.strip() for c in stmt.split(" FROM ", 1)[0][7:].split(",")]
+            elif "FROM ai_" in stmt and "FROM ai_aggregate_state" not in stmt:
+                cols = [c.strip().split(" AS ")[-1] for c in stmt.split(" FROM ", 1)[0][7:].split(",")]
                 rows, types = [], None
             elif "opentelemetry_traces" in stmt and Handler.span_cols is not None:
                 cols, rows = Handler.span_cols, Handler.span_rows
@@ -912,13 +912,15 @@ def test_session_batch_replacement_isolation_and_failure_keeps_anchor():
                     with lock:
                         rows = db.execute(
                             "SELECT client, session_id, session_start"
-                            " FROM store").fetchall()
-                    return _records(["client", "session_id", "session_start"],
-                                    [list(r) for r in rows])
+                            " FROM store WHERE " + stmt.split(" WHERE ", 1)[1]).fetchall()
+                    cols = [c.strip().split(" AS ")[-1]
+                            for c in stmt.split(" FROM ", 1)[0][7:].split(",")]
+                    return _records(cols, [[start, sid, client] + [None] * (len(cols) - 3)
+                                           for client, sid, start in rows])
                 if "FROM raw_retention_watermark" in stmt:
                     return _records(["deleted_before"], [[None]])
-                if "FROM ai_daily_summary" in stmt or "FROM ai_tool_daily" in stmt:
-                    cols = [c.strip() for c in stmt.split(" FROM ", 1)[0][7:].split(",")]
+                if "FROM ai_" in stmt and "FROM ai_aggregate_state" not in stmt:
+                    cols = [c.strip().split(" AS ")[-1] for c in stmt.split(" FROM ", 1)[0][7:].split(",")]
                     return _records(cols, [])
                 return _records(["table_name", "create_options"], [])
             if stmt.startswith("INSERT INTO ai_session_summary"):

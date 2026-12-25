@@ -270,62 +270,32 @@ def _strip_meta(row):
             if not k.startswith("_")}
 
 
-def _session_want(stmt):
-    in_lists = re.findall(r"\bIN\s*\(((?:\s*'(?:''|[^'])*'\s*,?)+)\)", stmt, re.I)
-    if in_lists:
-        return {lit.replace("''", "'") for group in in_lists
-                for lit in re.findall(r"'((?:''|[^'])*)'", group)}
-    groups = [g for g in re.findall(r"\(([^()]*)\)", stmt)
-              if re.search(r"=\s*'", g)]
-    if not groups:
-        return None
-    wanted = set()
-    for g in groups:
-        for lit in re.findall(r"=\s*'((?:''|[^'])*)'", g):
-            wanted.add(lit.replace("''", "'"))
-    return wanted
-
-
 def _session_match(rows, stmt):
-    """Refetch predicates: session-equality OR groups or day ranges."""
-    if "log_attributes" in stmt:
-        wanted = _session_want(stmt)
-        if wanted:
-            out = []
-            for row in rows:
-                try:
-                    attrs = json.loads(row.get("log_attributes") or "{}")
-                except ValueError:
-                    attrs = {}
-                if not isinstance(attrs, dict):
-                    attrs = {}
-                vals = [attrs.get(c) for c in
-                        ("coding_agent.session.id", "session.id",
-                         "conversation.id", "gen_ai.conversation.id")]
-                if any(v in wanted for v in vals if v):
-                    out.append(row)
-            return out
-    if " OR " in stmt.upper():
-        wanted = _session_want(stmt)
-        if wanted:
-            cols = ("span_attributes.coding_agent.session.id",
-                    "span_attributes.session.id",
-                    "span_attributes.conversation.id",
-                    "span_attributes.gen_ai.conversation.id")
-            got = [r for r in rows
-                   if any(r.get(c) in wanted for c in cols if r.get(c))]
-            if got or " OR " in stmt.upper():
-                return got
-    if "timestamp >=" in stmt:
-        day = _lit_arg(stmt, "timestamp", op=">=")
-        nxt = _lit_arg(stmt, "timestamp", op="<")
-        keep = []
-        for row in rows:
-            ts = str(row.get("timestamp") or "")
-            if ts >= (day or "") and (nxt is None or ts < nxt):
-                keep.append(row)
-        return keep
-    return list(rows)
+    """Execute the actual alias and time predicates against UTC fixture rows."""
+    if " WHERE " not in stmt:
+        return rows
+
+    def json_string(value, path):
+        try:
+            attrs = json.loads(value or "{}")
+        except ValueError:
+            return None
+        key = json.loads(path[2:])
+        val = attrs.get(key) if isinstance(attrs, dict) else None
+        return val if isinstance(val, str) else None
+
+    fields = (("log_attributes",) if "FROM opentelemetry_logs" in stmt
+              else agg.AI_SPAN_SESSION_COLS)
+    columns = ("timestamp", *fields)
+    with sqlite3.connect(":memory:") as db:
+        db.create_function("json_get_string", 2, json_string)
+        db.execute("CREATE TABLE raw (" +
+                   ", ".join('"' + col + '" TEXT' for col in columns) + ")")
+        db.executemany("INSERT INTO raw VALUES (" + ",".join("?" for _ in columns) + ")",
+                       [(agg.ts_lit(agg.parse_ts(row["timestamp"]))[1:-1],
+                         *(row.get(col) for col in fields)) for row in rows])
+        found = db.execute("SELECT rowid FROM raw WHERE " + stmt.split(" WHERE ", 1)[1])
+        return [rows[i - 1] for i, in found]
 
 
 def route(stmt):
@@ -334,7 +304,7 @@ def route(stmt):
         F.fault_n += 1
         if F.fault_n == F.fault[1]:
             raise FakeFault("injected failure on " + F.fault[0])
-    summary = re.search(r"\bFROM (ai_daily_summary|ai_tool_daily)\b", stmt)
+    summary = re.search(r"\bFROM (ai_session_summary|ai_activity_daily|ai_daily_summary|ai_tool_daily)\b", stmt)
     if summary and stmt.startswith(("SELECT ", "DELETE ")):
         table = summary.group(1)
         keys = _UPSERT_KEYS[table]
@@ -347,11 +317,14 @@ def route(stmt):
                                tuple(agg.ts_lit(agg.parse_ts(row.get(key)))[1:-1]
                                      if key == "day_start" else row.get(key)
                                      for key in keys) for row in stored])
-            result = db.execute(stmt)
             if stmt.startswith("SELECT "):
-                rows = result.fetchall()
+                columns, _ = _select_cols(stmt)
+                sql = "SELECT rowid FROM " + stmt.split(" FROM ", 1)[1]
+                rows = [[stored[index - 1].get(col) for col in columns]
+                        for index, in db.execute(sql)]
                 F.queries.append((stmt, len(rows)))
-                return _records([col[0] for col in result.description], rows)
+                return _records(columns, rows)
+            db.execute(stmt)
             survivors = {row[0] - 1 for row in db.execute("SELECT rowid FROM " + table)}
         F.derived[table] = [row for index, row in enumerate(stored) if index in survivors]
         F.queries.append((stmt, len(stored) - len(survivors)))
@@ -382,23 +355,6 @@ def route(stmt):
             rows = [[best]] if best else [[None]]
             F.queries.append((stmt, len(rows)))
             return _records(["deleted_before"], rows)
-        if "FROM ai_session_summary" in stmt:
-            cols, _ = _select_cols(stmt)
-            selected = F.derived["ai_session_summary"]
-            if " WHERE " in stmt:
-                with sqlite3.connect(":memory:") as db:
-                    db.execute("CREATE TABLE ai_session_summary "
-                               "(client TEXT, session_id TEXT, session_start TEXT)")
-                    db.executemany("INSERT INTO ai_session_summary VALUES (?,?,?)",
-                                   [(r.get("client"), r.get("session_id"),
-                                     _fmt(r.get("session_start"))) for r in selected])
-                    result = db.execute(stmt)
-                    rows = result.fetchall()
-                F.queries.append((stmt, len(rows)))
-                return _records(cols, rows)
-            rows = [[r.get(c) for c in cols] for r in selected]
-            F.queries.append((stmt, len(rows)))
-            return _records(cols, rows)
         for metric in [t for t, _ in F.catalog]:
             if '"%s"' % metric in stmt or "FROM %s" % metric in stmt:
                 bucket = F.store.metric_table_rows.get(
@@ -432,20 +388,6 @@ def route(stmt):
         F.queries.append((stmt, len(rows)))
         return {"output": [{"affectedrows": len(rows)}],
                 "execution_time_ms": 1}
-    if stmt.startswith("DELETE FROM ai_session_summary"):
-        stored = F.derived["ai_session_summary"]
-        with sqlite3.connect(":memory:") as db:
-            db.execute("CREATE TABLE ai_session_summary "
-                       "(client TEXT, session_id TEXT, session_start TEXT)")
-            db.executemany("INSERT INTO ai_session_summary VALUES (?, ?, ?)",
-                           [(r.get("client"), r.get("session_id"), r.get("session_start"))
-                            for r in stored])
-            db.execute(stmt)
-            survivors = {row[0] - 1 for row in db.execute("SELECT rowid FROM ai_session_summary")}
-        F.derived["ai_session_summary"] = [
-            row for index, row in enumerate(stored) if index in survivors]
-        F.queries.append((stmt, 1))
-        return {"output": [{"affectedrows": 1}], "execution_time_ms": 1}
     if stmt.startswith(("ALTER TABLE", "CREATE TABLE", "ADMIN ")):
         F.queries.append((stmt, 0))
         return {"output": [{"affectedrows": 0}], "execution_time_ms": 1}
@@ -1955,6 +1897,60 @@ def test_bounded_long_session_prefix_failure_and_late_retry():
         _restore(saved)
 
 
+def test_recovery_compares_all_summary_cells_and_retries_stale_session_delete():
+    saved = _guard()
+    real = install_fence()
+    _reset()
+    srv = serve()
+    try:
+        ctx, cfg = _ctx(srv), _cfg(max_rows=2)
+        traces, logs = base_history()
+        FakeGreptime.store.append("traces", traces)
+        FakeGreptime.store.append("logs", logs)
+        _metric_setup([metric_row(DAY2, "sM", 7)])
+        seed_fenced(ctx, cfg)
+        original = snapshot()
+        assert all(original[table] for table in DERIVED_TABLES)
+
+        def rebuild():
+            FakeGreptime.state["rev"] = "old"
+            FakeGreptime.queries.clear()
+            return agg.ai_section(ctx, cfg)
+
+        assert rebuild() == 0
+        assert snapshot() == original
+        assert not any(stmt.startswith("INSERT INTO " + table)
+                       for stmt, _ in FakeGreptime.queries for table in DERIVED_TABLES)
+        # Change only one cell per table. Restore NULL, zero and JSON correctly.
+        for table, field in zip(DERIVED_TABLES, (
+                "models", "activity_sources", "error_count", "avg_duration_ms")):
+            row = FakeGreptime.derived[table][0]
+            row[field] = "[]" if field in ("models", "activity_sources") else (
+                0 if row[field] is None else None)
+        assert rebuild() == 4
+        assert snapshot() == original
+
+        # A previous replacement was durable, but its stale-start DELETE failed.
+        stored = FakeGreptime.derived["ai_session_summary"]
+        stored.append(dict(stored[0], session_start=_fmt(DAY2 + dt.timedelta(days=3))))
+        FakeGreptime.fault = ("DELETE FROM ai_session_summary", 1)
+        try:
+            rebuild()
+        except agg.SqlError:
+            pass
+        else:
+            raise AssertionError("expected stale-session cleanup failure")
+        assert FakeGreptime.state["rev"] == "old"
+        FakeGreptime.fault = None
+        assert rebuild() == 0
+        assert snapshot() == original
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        restore_fence(real)
+        _restore(saved)
+
+
 def test_failed_full_snapshot_discards_scratch_and_preserves_fence():
     import os
     from unittest.mock import patch
@@ -1978,7 +1974,8 @@ def test_failed_full_snapshot_discards_scratch_and_preserves_fence():
         for owner, method in (
                 (ai_recovery.Recovery, "add_span"),
                 (ai_recovery.Recovery, "prepare"),
-                (ai_recovery, "write_batch")):
+                (agg, "_write_sessions"),
+                (agg, "_write_ai_days")):
             original = getattr(owner, method)
             close = ai_recovery.Recovery.close
             directories = []
@@ -2443,6 +2440,151 @@ def test_scoped_metric_batches_share_session_and_day_selectors():
                 raise AssertionError("unique raw rows must still obey the cap")
 
 
+def test_extra_history_skips_only_scanned_days_and_retries():
+    from unittest.mock import patch
+
+    saved = _guard()
+    real = install_fence()
+    try:
+        # Dirty days straddle a clean day. Each log alias must find the
+        # matching native record there, including IDs requiring SQL escaping.
+        traces, logs = [], []
+        for i, alias in enumerate(agg.AI_LOG_SESSION_COLS):
+            sid, call = "quoted' session %d" % i, "call-%d" % i
+            trace = span(DAY1, "t%d" % i, "p%d" % i, sid, "codex", 1, 1, call=call)
+            trace[agg.AI_SPAN_SESSION_COLS[i]] = trace.pop(agg.SESSION)
+            traces.append(trace)
+            native = clog(DAY2, sid, "codex", call, 40 + i, 5)
+            attrs = json.loads(native["log_attributes"])
+            attrs[alias] = attrs.pop("session.id")
+            native["log_attributes"] = json.dumps(attrs)
+            logs.append(native)
+        # Two aliases hit different batches. Keep the first equal-time
+        # redelivery and retain both tool and activity output.
+        day3 = DAY2 + dt.timedelta(days=1)
+        traces += [span(day3, "bulk%d" % i, "span", "s%03d" % i,
+                        "codex", 3, 2) for i in range(65)]
+        traces[-1]["span_attributes.session.id"] = "s000"
+        traces.append(dict(traces[-1], **{agg.TOKEN_IN: 700}))
+        traces.append(dict(span(day3, "commit", "commit", "s002", "codex", 0, 0),
+                           span_name="coding_agent.git.commit"))
+        traces.append(span(DAY2, "gap", "gap", "s001", "codex", 10, 5))
+        traces.append(span(DAY1, "free", "free", None, "codex", 9, 2))
+        logs += [tool_log(day3, "s001", "codex", "tool"),
+                 clog(day3, "s003", "codex", "once", 15, 2),
+                 clog(day3, "s003", "codex", "once", 999, 2)]
+        dirty = [span(day, "d%d" % i, "dirty", "dirty", "codex", 2, 1)
+                 for i, day in enumerate((DAY1, day3))]
+        _reset()
+        FakeGreptime.store.append("traces", traces)
+        FakeGreptime.store.append("logs", logs)
+        srv = serve()
+        try:
+            ctx, cfg = _ctx(srv), _cfg()
+            seed_fenced(ctx, cfg)
+            before, state = snapshot(), require_fence()
+            FakeGreptime.store.append("traces", dirty)
+            fetch = agg.guarded_fetch
+
+            def fail_extra(base, auth, database, statement, limit):
+                if "FROM opentelemetry_logs" in statement and " AND NOT " in statement:
+                    raise agg.SqlError("injected extra history failure")
+                return fetch(base, auth, database, statement, limit)
+
+            with patch.object(agg, "guarded_fetch", side_effect=fail_extra):
+                try:
+                    agg.ai_section(ctx, cfg)
+                except agg.SqlError as exc:
+                    assert "injected extra history" in str(exc)
+                else:
+                    raise AssertionError("history failure was ignored")
+            assert require_fence() == state and snapshot() == before
+            mark = len(FakeGreptime.queries)
+            agg.ai_section(ctx, cfg)
+            second = snapshot()
+            assert all(second[table] for table in DERIVED_TABLES)
+            summary_reads = [q for q, _ in FakeGreptime.queries[mark:]
+                             if "FROM ai_daily_summary" in q and q.startswith("SELECT")]
+            assert len(summary_reads) == 1
+            assert all(agg.ts_lit(day) in summary_reads[0] for day in (DAY1, day3))
+            assert agg.ts_lit(DAY2) not in summary_reads[0]
+            raw = [(q, n) for q, n in FakeGreptime.queries[mark:]
+                   if "FROM opentelemetry_" in q and " IN (" in q]
+            extra = [(q, n) for q, n in raw if " AND NOT " in q]
+            assert len(extra) == 4 and len(raw) == 6, raw
+            assert sum(n for q, n in extra if "FROM opentelemetry_traces" in q) == 1
+            assert sum(n for q, n in extra if "FROM opentelemetry_logs" in q) == 4
+            for query, _ in raw:
+                if "FROM opentelemetry_logs" in query:
+                    assert query.count("json_get_string(") == query.count(" IN (") == 4
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        _assert_oracle(second, traces + dirty, logs, _cfg())
+    finally:
+        restore_fence(real)
+        _restore(saved)
+
+
+def test_cross_day_redelivery_keeps_original_first_match():
+    saved = _guard()
+    real = install_fence()
+    try:
+        # An older event can arrive later. Neither timestamp sorting nor
+        # always preferring the cached day preserves both delivery orders.
+        traces = [span(day, "same", "span", "a", "codex", value, 1)
+                  for day, value in ((DAY2, 11), (DAY1, 22))]
+        logs = [clog(day, "b", "codex", "same", value, 1)
+                for day, value in ((DAY2, 33), (DAY1, 44))]
+        dirty = span(DAY1, "dirty", "dirty", "changed", "codex", 1, 1)
+        _reset()
+        FakeGreptime.store.append("traces", traces)
+        FakeGreptime.store.append("logs", logs)
+        srv = serve()
+        try:
+            ctx, cfg = _ctx(srv), _cfg()
+            seed_fenced(ctx, cfg)
+            FakeGreptime.store.append("traces", [dirty])
+            agg.ai_section(ctx, cfg)
+            second = snapshot()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        _assert_oracle(second, traces + [dirty], logs, _cfg())
+    finally:
+        restore_fence(real)
+        _restore(saved)
+
+
+def test_cached_session_rows_still_trigger_recovery_at_cap():
+    saved = _guard()
+    real = install_fence()
+    try:
+        traces = [span(day, "t%d" % i, "a", "cohort", "codex", 2, 3)
+                  for i, day in enumerate((DAY1, DAY1, DAY2, DAY2))]
+        dirty = span(DAY2, "dirty", "d", "changed", "codex", 1, 1)
+        _reset()
+        FakeGreptime.store.append("traces", traces)
+        srv = serve()
+        try:
+            ctx, cfg = _ctx(srv), _cfg(max_rows=3)
+            seed_fenced(ctx, cfg)
+            FakeGreptime.store.append("traces", [dirty])
+            mark = len(FakeGreptime.flight_log)
+            agg.ai_section(ctx, cfg)
+            second = snapshot()
+            # The session has two cached and two newly fetched rows. Each
+            # separate read fits the cap, their original history does not.
+            assert any(f["rows"] == 5 for f in FakeGreptime.flight_log[mark:])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        _assert_oracle(second, traces + [dirty], [], _cfg())
+    finally:
+        restore_fence(real)
+        _restore(saved)
+
+
 def test_large_dirty_cohort_matches_full_cross_day_oracle():
     saved = _guard()
     real = install_fence()
@@ -2486,10 +2628,86 @@ def test_metric_column_lookup_keeps_tables_separate_and_missing_unprovable():
     assert "missing" not in columns
 
 
+def test_repeated_flush_and_retry():
+    from unittest.mock import patch
+    saved = _guard()
+    real = install_fence()
+    try:
+        traces, logs = base_history()
+        _reset()
+        store = FakeGreptime.store
+        store.append("traces", traces)
+        store.append("logs", logs)
+        srv = serve()
+        try:
+            ctx, cfg = _ctx(srv), _cfg()
+            seed_fenced(ctx, cfg)
+            with patch.object(agg, "_ai_fenced_full", side_effect=AssertionError("redundant rebuild")):
+                for row in late_rows()[0][:2]:
+                    traces.append(row)
+                    store.append("traces", [row])
+                    store.flush()
+                    before = require_fence()
+                    with patch.object(agg, "_ai_write", side_effect=agg.SqlError("interrupted")):
+                        try:
+                            agg.ai_section(ctx, cfg)
+                        except agg.SqlError as error:
+                            assert str(error) == "interrupted"
+                        else:
+                            raise AssertionError("missing write attempt")
+                    assert require_fence() == before
+                    agg.ai_section(ctx, cfg)
+                    assert require_fence() != before
+                second = snapshot()
+            store.traces.pop(0)
+            store.append("traces", [traces[-1]])
+            store.flush()
+            with patch.object(agg, "_ai_fenced_full", return_value=12345):
+                assert agg.ai_section(ctx, cfg) == 12345
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        _assert_oracle(second, traces, logs, _cfg())
+    finally:
+        restore_fence(real)
+        _restore(saved)
+
+
+def test_summary_file_limit_preserves_cursor():
+    from unittest.mock import patch
+    columns = ["day_start", "client"]
+    def page(*args):
+        query = args[-1]
+        if "day_start > " not in query:
+            return columns, [["2026-01-01", "a"]]
+        if "day_start<" in query:
+            return columns, []
+        if "day_start>=" in query:
+            return columns, [] if "client > 'b'" in query else [["2026-01-02", "b"]]
+        raise agg.SqlError("Too many files to read concurrently: 401")
+
+    with patch.object(agg, "fetch_rows", side_effect=page):
+        rows = list(agg._stored_summary((), "ai_daily_summary", columns, 2, "", 1))
+        assert [r[0][1] for r in rows] == ["a", "b"]
+    with patch.object(agg, "fetch_rows", side_effect=agg.SqlError("offline")) as read:
+        try:
+            list(agg._stored_summary((), "ai_daily_summary", columns, 2, "", 1))
+        except agg.SqlError:
+            assert read.call_count == 1
+        else:
+            raise AssertionError("lost SQL failure")
+
+
 TESTS = (
+    test_repeated_flush_and_retry,
+    test_summary_file_limit_preserves_cursor,
+    test_recovery_compares_all_summary_cells_and_retries_stale_session_delete,
     test_metric_column_lookup_keeps_tables_separate_and_missing_unprovable,
     test_scoped_metric_batches_share_session_and_day_selectors,
     test_large_dirty_cohort_matches_full_cross_day_oracle,
+    test_extra_history_skips_only_scanned_days_and_retries,
+    test_cached_session_rows_still_trigger_recovery_at_cap,
+    test_cross_day_redelivery_keeps_original_first_match,
     test_session_history_lookup_matches_all_aliases_without_duplicates,
     test_failed_full_snapshot_discards_scratch_and_preserves_fence,
     test_scalar_dimensions_merge_and_v3_checkpoint_repairs_without_input,

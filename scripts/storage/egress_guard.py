@@ -148,6 +148,7 @@ def latch(directory, state, reason):
             state.pop(key, None)
     elif "block_episode" not in state:
         state["block_episode"] = uuid.uuid4().hex
+    state.pop("planned_boot", None)
     state.update(blocked=True, reason=reason)
     save(directory, state)
 
@@ -444,6 +445,43 @@ def alert(directory, config, stopped):
             state["alerted"] = ["soft", "hard"] if level == "hard" else ["soft"]
             save(directory, state)
 
+def boot_id():
+    return uuid.UUID(Path("/proc/sys/kernel/random/boot_id").read_text().strip()).hex
+
+
+def shutdown_candidate(state, services):
+    """Opt in only for a healthy stack during actual host shutdown."""
+    if (not services or state["blocked"] or not state.get("last") or not state.get("last_write")
+            or not state.get("instance") or state.get("metrics_failure_count")
+            or not 0 <= time.time() - state.get("sample_at", 0) <= MAX_OBSERVATION_GAP
+            or state["day_used_bytes"] >= HARD_BYTES or state["month_used_bytes"] >= MONTH_BYTES
+            or state["storage_used_bytes"] >= state["storage_limit_bytes"]):
+        return None
+    try:
+        status = subprocess.run(["systemctl", "is-system-running"], capture_output=True,
+                                text=True, timeout=5)
+        if status.stdout.strip() != "stopping":
+            return None
+        running = docker("ps", "--filter", "label=com.docker.compose.project=" + state["project"],
+                         "--format", '{{.Label "com.docker.compose.service"}}', timeout=5)
+        if sorted(running.split()) != sorted(services.split(",")):
+            return None
+        return {"boot": boot_id(), "services": services}
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def planned_boot_allowed(state, project, services):
+    marker = state.get("planned_boot") or {}
+    return (state["blocked"] and state["project"] == project
+            and state.get("reason") == "planned monitor stop"
+            and state.get("monitor_exit", {}).get("SERVICE_RESULT") == "success"
+            and state.get("block_episode") and marker.get("episode") == state["block_episode"]
+            and services and marker.get("services") == services
+            and marker.get("boot") and uuid.UUID(marker["boot"]).hex != boot_id()
+            and "storage_used_bytes" in state and "month_used_bytes" in state)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state-dir", required=True, type=Path)
@@ -456,9 +494,13 @@ def main(argv=None):
         p.add_argument("--storage-limit-bytes", type=int, default=STORAGE_BYTES)
         if name == "arm":
             p.add_argument("--project", required=True)
+        else:
+            p.add_argument("--planned-boot", metavar="PROJECT")
+            p.add_argument("--resume-services", help="exact comma-separated service list")
     sub.add_parser("status")
     sub.add_parser("prepare-stop", help="systemd ExecStop: record this live invocation's planned stop")
     trip = sub.add_parser("trip")
+    trip.add_argument("--resume-services", help="opt in to recording a healthy system shutdown")
     trip.add_argument("--grace", type=int, default=10)
     trip.add_argument("--systemd-stop", action="store_true",
                       help="systemd ExecStopPost: classify this invocation's shutdown")
@@ -491,6 +533,7 @@ def main(argv=None):
     if args.command == "trip":
         if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", args.project):
             parser.error("invalid exact Compose project")
+        candidate = None
         try:
             with locked(directory):
                 revoke(directory)
@@ -510,6 +553,8 @@ def main(argv=None):
                     raise ValueError("trip project differs from persistent state; selected project stopped")
                 if args.systemd_stop:
                     state["monitor_exit"] = {"SERVICE_RESULT": os.environ.get("SERVICE_RESULT", "")}
+                if planned:
+                    candidate = shutdown_candidate(state, args.resume_services)
                 reason = state.get("reason") if state["blocked"] else None
                 if reason == "planned monitor stop":
                     reason = None
@@ -528,6 +573,14 @@ def main(argv=None):
                         alert(directory, args.telegram_config, stopped)
                     except Exception:
                         print("Trip notification unavailable; inspect private guard state", flush=True)
+        # Publish eligibility only after stop() proves that the project is down.
+        if candidate:
+            with locked(directory):
+                current = load(directory)
+                if current["blocked"] and current.get("block_episode") == state["block_episode"] and (
+                        current.get("reason") == "planned monitor stop"):
+                    current["planned_boot"] = dict(candidate, episode=state["block_episode"])
+                    save(directory, current)
         return
     with locked(directory):
         if args.command == "arm":
@@ -540,6 +593,10 @@ def main(argv=None):
         else:
             state = load(directory)
         if args.command in ("arm", "unblock"):
+            if args.command == "unblock" and args.planned_boot is not None:
+                if (not planned_boot_allowed(state, args.planned_boot, args.resume_services)
+                        or args.storage_used_bytes is not None):
+                    parser.error("no matching planned host shutdown")
             daily(state, time.time())
             if args.storage_used_bytes is not None:
                 if (args.storage_used_bytes < 0 or args.storage_limit_bytes <= 0
@@ -566,7 +623,7 @@ def main(argv=None):
             state["last_write"] = None
             clear_metrics_failures(state)
             for key in ("block_episode", "block_alerted", "block_alert_attempt_at", "block_alert_attempt_level",
-                        "observation_gap_seconds", "monitor_exit"):
+                        "observation_gap_seconds", "monitor_exit", "planned_boot"):
                 state.pop(key, None)
             save(directory, state)
             # run must start before DB: arm alone does not grant a lease.
